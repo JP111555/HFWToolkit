@@ -18,6 +18,8 @@ def build_blend_headless(
     enable_detail_nodes: bool = True,
     export_fbx: Path | None = None,
     build_control_rig: bool = True,
+    combine_animations_fbx: bool = False,
+    strip_root_motion: bool = False,
 ) -> Path:
     """Invoke Blender 5.3 in `--background` mode to assemble `bundle_dir` into `output_blend` (and optional rigged `.fbx`)."""
     cfg = config or ToolkitConfig.load()
@@ -45,6 +47,10 @@ def build_blend_headless(
         cmd.append("--no-control-rig")
     if export_fbx is not None:
         cmd.extend(["--export-fbx", str(Path(export_fbx).resolve())])
+    if combine_animations_fbx:
+        cmd.append("--combine-anims-fbx")
+    if strip_root_motion:
+        cmd.append("--strip-root-motion")
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not output_blend.exists():

@@ -169,6 +169,10 @@
             <label class="chk-inline"><input type="checkbox" id="chk-unpack" /> Unpack</label>
             <label class="chk-inline"><input type="checkbox" id="chk-pack" /> Pack</label>
           </div>
+          <div class="export-row" style="align-items:center;gap:8px;">
+            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="chk-combine-anims-fbx" /> All-in-One FBX</label>
+            <label class="chk-inline" title="Strip root bone translation so machines animate in place without moving across the scene"><input type="checkbox" id="chk-strip-root-motion" /> In-Place (No Root Move)</label>
+          </div>
         </div>
 
         <!-- Character-Specific Export Controls (Same Clean Midbar Style!) -->
@@ -206,6 +210,10 @@
               <option value="category:emote">Anims: Emotes</option>
               <option value="selected">Anims: Checked (0)</option>
             </select>
+          </div>
+          <div class="export-row" style="align-items:center;gap:8px;">
+            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="ch-chk-combine-anims-fbx" /> All-in-One FBX</label>
+            <label class="chk-inline" title="Strip root bone translation so characters animate in place without moving across the scene"><input type="checkbox" id="ch-chk-strip-root-motion" /> In-Place (No Root Move)</label>
           </div>
         </div>
 

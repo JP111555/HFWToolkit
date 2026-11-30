@@ -641,5 +641,208 @@ def test_horus_dynamic_discovery_and_shifted_patch_self_heal(tmp_path: Path):
         cat.close()
 
 
+def test_ue5_combined_anim_fbx_and_strip_root_motion(tmp_path: Path):
+    """Verify in-place root-motion stripping, single combined multi-take FBX export, UE5 script, and Web UI wiring."""
+    import subprocess
+    import numpy as np
+
+    from hfw_toolkit.extract.animations import DecodedAnimation, is_root_motion_bone, remap_animation_to_blender_basis
+    from hfw_toolkit.extract.skeleton import JointInfo, SkeletonData
+    from hfw_toolkit.shaders.unreal_export import generate_ue5_machine_script
+    from hfw_toolkit.web.app import ExportBlendRequest, ExportCharacterRequest
+
+    # 1. Root bone detector: rootBone/parentless root = True; hipsBone/pelvis/child bones = False
+    assert is_root_motion_bone("rootBone", -1) is True
+    assert is_root_motion_bone("Root", -1) is True
+    assert is_root_motion_bone("hipsBone", 1) is False
+    assert is_root_motion_bone("hipsBone", -1) is False
+    assert is_root_motion_bone("C_spine_sjnt_1", 2) is False
+
+    # 2. Synthetic animation remap: strip_root_motion=True locks rootBone translation to (0,0,0) while keeping root rotation & hips motion!
+    eye = np.eye(4, dtype=np.float64)
+    hips_w = np.eye(4, dtype=np.float64)
+    hips_w[2, 3] = 1.2
+    skel = SkeletonData(
+        object_id="1:0",
+        joints=[
+            JointInfo(index=0, name="rootBone", parent_index=-1, uuid="u0", local_matrix=eye.copy(), world_matrix=eye.copy()),
+            JointInfo(index=1, name="groundBone", parent_index=0, uuid="u1", local_matrix=eye.copy(), world_matrix=eye.copy()),
+            JointInfo(index=2, name="hipsBone", parent_index=1, uuid="u2", local_matrix=hips_w.copy(), world_matrix=hips_w.copy()),
+        ],
+        helpers=[],
+    )
+    F = 10
+    trans = np.zeros((F, 3, 3), dtype=np.float32)
+    trans[:, 0, 1] = np.linspace(2.0, 18.0, F)  # rootBone traverses +16m forward (+2m offset at frame 0!)
+    trans[:, 0, 2] = np.linspace(0.0, 3.0, F)   # rootBone jumps +3m up
+    trans[:, 2, 2] = 1.2 + 0.35 * np.sin(np.linspace(0.0, np.pi, F))  # hipsBone local bounce
+    rots = np.zeros((F, 3, 4), dtype=np.float32)
+    rots[:, :, 3] = 1.0  # identity xyzw
+    # Add 45-deg Z turn on rootBone
+    ang = np.linspace(0.0, np.pi / 4.0, F)
+    rots[:, 0, 2] = np.sin(ang / 2.0)
+    rots[:, 0, 3] = np.cos(ang / 2.0)
+    scales = np.ones((F, 3, 3), dtype=np.float32)
+    dec = DecodedAnimation(
+        anim_id="99:1",
+        name="Charge_Test",
+        category="combat",
+        skeleton_id="1:0",
+        duration=0.3,
+        sample_rate=30.0,
+        num_frames=F,
+        joint_names=["rootBone", "groundBone", "hipsBone"],
+        rotations_xyzw=rots,
+        translations=trans,
+        scales=scales,
+        has_rot_track=[True, False, False],
+        has_trans_track=[True, False, True],
+        has_scale_track=[False, False, False],
+        locomotion_delta_t=(0.0, 16.0, 3.0),
+    )
+
+    keep = remap_animation_to_blender_basis(dec, skel, strip_root_motion=False)
+    stripped = remap_animation_to_blender_basis(dec, skel, strip_root_motion=True)
+
+    root_i = stripped["joint_names"].index("rootBone")
+    hips_i = stripped["joint_names"].index("hipsBone")
+    assert float(np.max(np.abs(keep["loc"][:, root_i, :]))) > 15.0
+    assert float(np.max(np.abs(stripped["loc"][:, root_i, :]))) == 0.0
+    assert bool(stripped["has_loc"][root_i]) is True
+    assert stripped["locomotion_delta_t"] == [0.0, 0.0, 0.0]
+    # Root rotation & hipsBone vertical bounce MUST remain intact!
+    assert np.allclose(stripped["rot_wxyz"][:, root_i, :], keep["rot_wxyz"][:, root_i, :], atol=1e-5)
+    assert np.allclose(stripped["loc"][:, hips_i, :], keep["loc"][:, hips_i, :], atol=1e-5)
+    assert float(np.max(np.abs(stripped["loc"][:, hips_i, 2]))) > 0.30
+
+    # 3. UE5 script generation + Web API Pydantic schemas + Web UI HTML/JS wiring
+    ue_script = generate_ue5_machine_script(
+        {
+            "display_name": "Clawstrider",
+            "asset_kind": "machine",
+            "joints": [{"name": "rootBone"}],
+            "materials": {},
+            "animations": [{"name": "Charge_Test", "fbx_filename": "HFW_Charge_Test.fbx", "duration": 0.3, "num_frames": 10}],
+            "combine_animations_fbx": True,
+            "all_in_one_fbx": True,
+            "strip_root_motion": True,
+        },
+        tmp_path,
+        fbx_filename="Clawstrider.fbx",
+    )
+    ast.parse(ue_script)
+    assert "ALL_IN_ONE_FBX = True" in ue_script
+    assert "STRIP_ROOT_MOTION = True" in ue_script
+    assert "opts.import_animations = bool(IS_SKELETAL and ALL_IN_ONE_FBX and ANIMATIONS_META)" in ue_script
+
+    req_m = ExportBlendRequest(machine="Clawstrider", export_fbx=True, combine_animations_fbx=True, strip_root_motion=True)
+    req_c = ExportCharacterRequest(char_id="aloy", export_fbx=True, combine_animations_fbx=True, strip_root_motion=True)
+    assert req_m.combine_animations_fbx and req_m.strip_root_motion
+    assert req_c.combine_animations_fbx and req_c.strip_root_motion
+
+    root = Path(__file__).resolve().parent.parent
+    html_src = (root / "hfw_toolkit" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+    js_src = (root / "hfw_toolkit" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "chk-combine-anims-fbx" in html_src and "chk-strip-root-motion" in html_src
+    assert "ch-chk-combine-anims-fbx" in html_src and "ch-chk-strip-root-motion" in html_src
+    assert "combine_animations_fbx" in js_src and "strip_root_motion" in js_src
+
+    # 4. Live end-to-end headless Blender 5.3 export (All-in-One FBX: Rig + Embedded PBR Textures + 3 Takes, In-Place!)
+    cfg = ToolkitConfig.load()
+    if not (cfg.streaming_graph_path.is_file() and cfg.blender_exe.is_file()):
+        return
+
+    import shutil
+    from hfw_toolkit.blender import build_blend_headless
+    from hfw_toolkit.decima import AssetCatalog, HFWGame
+    from hfw_toolkit.extract import assemble_machine, resolve_machine_entity_id
+
+    game = HFWGame(cfg)
+    cat = AssetCatalog(cfg.index_db_path)
+    try:
+        oid, code, disp = resolve_machine_entity_id(game, cat, "Clawstrider")
+        asm = assemble_machine(game, oid, codename=code, display_name=disp, variant_index=0, lod_index=2, include_broken_states=False)
+        bdir = tmp_path / "cw_ue5"
+        export_assembly_bundle(
+            game,
+            asm,
+            bdir,
+            max_texture_size=128,
+            # Include 1587:401 (Melee_Attack: normally traverses 36.37m across the scene!) + 2 more locomotion clips
+            animations="1587:401,1587:1006,1587:1134",
+            strip_root_motion=True,
+            combine_animations_fbx=True,
+        )
+        fbx_out = bdir / "Clawstrider.fbx"
+        blend_out = bdir / "Clawstrider.blend"
+        build_blend_headless(
+            bdir,
+            blend_out,
+            config=cfg,
+            export_fbx=fbx_out,
+            build_control_rig=True,
+            combine_animations_fbx=True,
+            strip_root_motion=True,
+        )
+        assert fbx_out.is_file()
+        anim_fbxs = list((bdir / "animations").glob("*.fbx")) if (bdir / "animations").exists() else []
+        assert len(anim_fbxs) == 0, f"All-in-One mode must emit ZERO separate animations/*.fbx files, got {anim_fbxs}"
+
+        # Copy ONLY Clawstrider.fbx into an isolated empty folder (zero external textures!) and re-import in Blender 5.3!
+        iso_dir = tmp_path / "isolated_fbx"
+        iso_dir.mkdir()
+        iso_fbx = iso_dir / "Clawstrider.fbx"
+        shutil.copy2(fbx_out, iso_fbx)
+
+        verify_py = tmp_path / "verify_aio.py"
+        verify_py.write_text(
+            f"""
+import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=r"{iso_fbx}", anim_offset=0.0)
+arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+packed_imgs = [im for im in bpy.data.images if im.packed_file is not None]
+acts = list(bpy.data.actions)
+assert len(arms) == 1 and len(meshes) > 0, f"Expected 1 armature & meshes, got {{len(arms)}}, {{len(meshes)}}"
+assert len(packed_imgs) >= 15, f"Expected embedded textures inside All-in-One FBX, got {{len(packed_imgs)}}"
+assert len(acts) == 3, f"Expected 3 takes in All-in-One FBX, got {{len(acts)}}: {{[a.name for a in acts]}}"
+arm = arms[0]
+hips_max_any = 0.0
+for act in acts:
+    ad = arm.animation_data_create()
+    ad.action = act
+    if hasattr(ad, "action_slot") and hasattr(act, "slots") and len(act.slots) > 0:
+        ad.action_slot = act.slots[0]
+    f0, f1 = int(round(act.frame_range[0])), int(round(act.frame_range[1]))
+    hips_pts = []
+    step = max(1, (f1 - f0) // 10)
+    for fr in list(range(f0, f1 + 1, step)) + [f1]:
+        bpy.context.scene.frame_set(fr)
+        if "rootBone" in arm.pose.bones:
+            tlen = arm.pose.bones["rootBone"].matrix.to_translation().length
+            assert tlen < 1e-4, f"rootBone moved {{tlen}}m in {{act.name}} frame {{fr}}"
+        if "hipsBone" in arm.pose.bones:
+            hips_pts.append(arm.pose.bones["hipsBone"].matrix.to_translation().copy())
+    if len(hips_pts) >= 2:
+        hips_max_any = max(hips_max_any, max((p - hips_pts[0]).length for p in hips_pts))
+assert hips_max_any > 0.25, f"hipsBone should still animate dynamically in-place, got {{hips_max_any}}m"
+print("UE5_ALL_IN_ONE_INPLACE_OK", len(acts), len(packed_imgs))
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(cfg.blender_exe), "--background", "--factory-startup", "--python", str(verify_py)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        assert res.returncode == 0 and "UE5_ALL_IN_ONE_INPLACE_OK 3 " in res.stdout, f"{res.stdout}\n{res.stderr}"
+    finally:
+        cat.close()
+        game.close()
+
+
+
 
 

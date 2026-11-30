@@ -1193,11 +1193,20 @@ def _quat_xyzw_to_mat3(q: np.ndarray) -> np.ndarray:
     )
 
 
+def is_root_motion_bone(joint_name: str, parent_index: int) -> bool:
+    """Return True for a skeleton's locomotion root bone (`rootBone` / parentless root), excluding hips/pelvis."""
+    low = (joint_name or "").lower()
+    if any(tok in low for tok in ("hip", "pelvis", "cog")):
+        return False
+    return parent_index < 0 or low in ("rootbone", "root")
+
+
 def remap_animation_to_blender_basis(
     decoded: DecodedAnimation,
     target_skeleton: SkeletonData,
     *,
     preserve_non_root_bone_lengths: bool = False,
+    strip_root_motion: bool = False,
 ) -> dict[str, Any]:
     """Map a decoded HFW clip onto `target_skeleton` by joint name and compute exact Blender `pose_bone.matrix_basis` TRS."""
     F = decoded.num_frames
@@ -1284,7 +1293,12 @@ def remap_animation_to_blender_basis(
             if float(np.dot(out_rot[f - 1, k], out_rot[f, k])) < 0.0:
                 out_rot[f, k] = -out_rot[f, k]
 
-        if use_t and float(np.max(np.abs(out_loc[:, k, :]))) > 1e-4:
+        if strip_root_motion and is_root_motion_bone(bname, dst_j.parent_index):
+            # Lock root-bone translation to (0, 0, 0) on every frame so the animation plays cleanly in-place
+            # while keeping root rotation (turns) and all hips/body/limb animations intact!
+            out_loc[:, k, :] = 0.0
+            out_has_loc[k] = True
+        elif use_t and float(np.max(np.abs(out_loc[:, k, :]))) > 1e-4:
             out_has_loc[k] = True
         if use_r:
             out_has_rot[k] = True
@@ -1307,7 +1321,7 @@ def remap_animation_to_blender_basis(
         "has_loc": out_has_loc,
         "has_rot": out_has_rot,
         "has_scale": out_has_scale,
-        "locomotion_delta_t": list(decoded.locomotion_delta_t),
+        "locomotion_delta_t": [0.0, 0.0, 0.0] if strip_root_motion else list(decoded.locomotion_delta_t),
         "events": [{"time": t, "name": nm} for t, nm in decoded.events],
     }
 
@@ -1320,6 +1334,7 @@ def resolve_animations_for_export(
     asset_kind: str = "machine",
     animations_spec: int | list[str] | str | None = None,
     gender: str = "female",
+    strip_root_motion: bool = False,
 ) -> list[dict[str, Any]]:
     """Resolve `animations_spec` into remapped clip dicts with NO artificial clip cap!
 
@@ -1410,6 +1425,7 @@ def resolve_animations_for_export(
                 dec,
                 skeleton,
                 preserve_non_root_bone_lengths=preserve_lengths,
+                strip_root_motion=strip_root_motion,
             )
             if remapped["joint_names"]:
                 results.append(remapped)
@@ -1427,6 +1443,7 @@ def export_animation_pack(
     asset_kind: str = "machine",
     animations_spec: int | list[str] | str = "all",
     gender: str = "female",
+    strip_root_motion: bool = False,
 ) -> Path:
     """Export ONLY `assembly.json` (animations manifest) + `animations.npz` — fast add-on import without re-exporting meshes/textures!"""
     out_dir = Path(out_dir)
@@ -1438,6 +1455,7 @@ def export_animation_pack(
         asset_kind=asset_kind,
         animations_spec=animations_spec,
         gender=gender,
+        strip_root_motion=strip_root_motion,
     )
     anim_arrays: dict[str, np.ndarray] = {}
     anim_metas: list[dict[str, Any]] = []

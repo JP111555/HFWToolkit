@@ -689,7 +689,17 @@ def generate_ue5_machine_script(
         for a in (manifest.get("animations") or ())
     ]
     anims_json_str = json.dumps(anims_meta, indent=2)
+    all_in_one_fbx = bool(manifest.get("all_in_one_fbx") or manifest.get("combine_animations_fbx"))
+    strip_root_motion = bool(manifest.get("strip_root_motion", False))
     bundle_abs = str(Path(bundle_dir).resolve())
+
+    anim_mode_summary = (
+        f"single All-in-One FBX (`{fbx_name}`: Rig + Meshes + Embedded Textures + {len(anims_meta)} animation takes)"
+        if all_in_one_fbx
+        else f"{len(anims_meta)} extracted HFW animation FBX clip(s) in `animations/`"
+    )
+    if strip_root_motion:
+        anim_mode_summary += " [In-Place: root bone movement stripped]"
 
     return f'''"""Auto-generated Unreal Engine 5 Rig/Asset, Control Rig, Animations & Animated Shader Importer for {disp}.
 
@@ -697,7 +707,7 @@ Imported automatically by HFWToolkit (`{manifest.get("entity_id", "")}`, `{manif
   - {"Rigged SkeletalMesh + Skeleton" if is_skeletal else "StaticMesh"} (`{fbx_name}`)
   - Native UE5 Control Rig (`CR_{safe_mach}`) with BOTH Forwards Solve (IK/FK) and Backwards Solve
     so UE5 Sequencer's "Bake To Control Rig" works out-of-the-box on any imported HFW animation!
-  - Automatic `AnimSequence` import for all {len(anims_meta)} extracted HFW animation FBX clip(s) in `animations/`
+  - Automatic `AnimSequence` import for {anim_mode_summary}
   - Shared `MPC_HFW_MachineControl` Material Parameter Collection for 1-click Muscle / Eye / Liquid / Plasma / Speed control
   - ALL {len(mat_entries)} Decima PBR & DXIL-Verified Animated Shaders:
       * Decima Smoothness -> UE5 Roughness (`OneMinus`) + Worn-Metal Edge Recovery (`F0 = RFL^2`)
@@ -726,6 +736,8 @@ DEST_PACKAGE = {dest_root!r}
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else r"{bundle_abs}"
 TEXTURE_DIR = os.path.join(SCRIPT_DIR, "textures")
 ANIM_DIR = os.path.join(SCRIPT_DIR, "animations")
+ALL_IN_ONE_FBX = {all_in_one_fbx!r}
+STRIP_ROOT_MOTION = {strip_root_motion!r}
 FBX_CANDIDATES = [
     os.path.join(SCRIPT_DIR, {fbx_name!r}),
     os.path.join(os.path.dirname(SCRIPT_DIR), {fbx_name!r}),
@@ -2436,12 +2448,18 @@ def import_machine_fbx(built_materials: dict):
     opts.import_as_skeletal = bool(IS_SKELETAL)
     opts.import_materials = False
     opts.import_textures = False
-    opts.import_animations = False
+    opts.import_animations = bool(IS_SKELETAL and ALL_IN_ONE_FBX and ANIMATIONS_META)
     if IS_SKELETAL:
         opts.skeletal_mesh_import_data.combine_meshes = True
         opts.skeletal_mesh_import_data.import_morph_targets = False
         if hasattr(opts.skeletal_mesh_import_data, "vertex_color_import_option"):
             opts.skeletal_mesh_import_data.vertex_color_import_option = unreal.VertexColorImportOption.REPLACE
+        if opts.import_animations:
+            adata = opts.anim_sequence_import_data
+            adata.import_bone_tracks = True
+            adata.convert_scene = True
+            if hasattr(unreal, "FBXAnimationLengthImportType"):
+                adata.animation_length = unreal.FBXAnimationLengthImportType.FBXALIT_EXPORTED_TIME
     else:
         opts.static_mesh_import_data.combine_meshes = True
         if hasattr(opts.static_mesh_import_data, "vertex_color_import_option"):
@@ -2482,13 +2500,20 @@ def import_machine_fbx(built_materials: dict):
 
 
 def import_animations_fbx(mesh_asset):
-    """Import all exported HFW `animations/*.fbx` clips as UE5 `AnimSequence`s bound to `mesh_asset.skeleton`."""
-    if not IS_SKELETAL or mesh_asset is None or not os.path.isdir(ANIM_DIR):
+    """Import exported HFW animation FBX file(s) (`animations/*.fbx`) as UE5 `AnimSequence`s (skipped when already embedded in All-in-One FBX)."""
+    if not IS_SKELETAL or mesh_asset is None:
+        return []
+    if ALL_IN_ONE_FBX:
+        in_place_note = " (In-Place / root motion stripped)" if STRIP_ROOT_MOTION else ""
+        unreal.log(f"[HFW] All-in-One FBX mode: animations imported directly from main FBX{{in_place_note}}.")
+        return []
+    if not os.path.isdir(ANIM_DIR):
         return []
     skel = getattr(mesh_asset, "skeleton", None)
     if skel is None:
         return []
 
+    dest_anim_pkg = DEST_PACKAGE + "/Animations"
     fbx_files = []
     seen = set()
     for am in ANIMATIONS_META:
@@ -2505,7 +2530,6 @@ def import_animations_fbx(mesh_asset):
     if not fbx_files:
         return []
 
-    dest_anim_pkg = DEST_PACKAGE + "/Animations"
     imported = []
     for fbx_path, clip_name in fbx_files:
         try:
@@ -2539,7 +2563,8 @@ def import_animations_fbx(mesh_asset):
         except Exception as exc:
             unreal.log_warning(f"[HFW] AnimSequence import skipped for {{clip_name}}: {{exc}}")
 
-    unreal.log(f"[HFW] Imported {{len(imported)}}/{{len(fbx_files)}} UE5 AnimSequence(s) -> {{dest_anim_pkg}}")
+    in_place_note = " (In-Place / root motion stripped)" if STRIP_ROOT_MOTION else ""
+    unreal.log(f"[HFW] Imported {{len(imported)}}/{{len(fbx_files)}} UE5 AnimSequence(s){{in_place_note}} -> {{dest_anim_pkg}}")
     return imported
 
 

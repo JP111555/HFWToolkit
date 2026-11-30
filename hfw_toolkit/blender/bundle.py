@@ -1705,6 +1705,8 @@ def export_assembly_bundle(
     asset_kind: str = "machine",
     extra_metadata: dict[str, Any] | None = None,
     animations: int | list[str] | str | None = None,
+    strip_root_motion: bool = False,
+    combine_animations_fbx: bool = False,
 ) -> Path:
     """Write a complete self-contained Canonical Assembly Bundle (`assembly.json` + `geometry.npz` + `textures/`).
 
@@ -2018,6 +2020,7 @@ def export_assembly_bundle(
                 asset_kind=asset_kind,
                 animations_spec=animations,
                 gender=gender_hint,
+                strip_root_motion=strip_root_motion,
             )
             if decoded_clips:
                 anim_arrays: dict[str, np.ndarray] = {}
@@ -2083,6 +2086,9 @@ def export_assembly_bundle(
         "helpers": helpers_manifest,
         "rig_spec": rig_spec,
         "animations": animations_manifest,
+        "strip_root_motion": bool(strip_root_motion),
+        "combine_animations_fbx": bool(combine_animations_fbx),
+        "all_in_one_fbx": bool(combine_animations_fbx),
         "parts": parts_manifest,
         "materials": materials_manifest,
     }

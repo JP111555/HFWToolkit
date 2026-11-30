@@ -275,6 +275,8 @@ def _cmd_export_bundle(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             max_texture_size=args.max_tex_size,
             unpack_textures=args.unpack_textures,
             animations=getattr(args, "animations", None),
+            strip_root_motion=getattr(args, "strip_root_motion", False),
+            combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
         )
         print(
             f"Exported bundle for {disp} ({asm.variant_label}, textures={'unpacked' if args.unpack_textures else 'packed'}): "
@@ -317,6 +319,8 @@ def _cmd_export_blend(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             max_texture_size=args.max_tex_size,
             unpack_textures=args.unpack_textures,
             animations=getattr(args, "animations", None),
+            strip_root_motion=getattr(args, "strip_root_motion", False),
+            combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
         )
         fbx_out = (bundle_dir / f"{disp.replace('/', '_').replace(' ', '_')}.fbx") if getattr(args, "export_fbx", False) else None
         print(f"[3/3] Building ready-to-use Blender 5.3 scene -> {out_blend}")
@@ -328,6 +332,8 @@ def _cmd_export_blend(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             enable_detail_nodes=not args.no_detail,
             export_fbx=fbx_out,
             build_control_rig=not getattr(args, "no_control_rig", False),
+            combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
+            strip_root_motion=getattr(args, "strip_root_motion", False),
         )
         print(f"Success! Open directly in Blender 5.3: {out_blend}")
         if fbx_out and fbx_out.exists():
@@ -365,6 +371,8 @@ def _cmd_export_ue5(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             max_texture_size=args.max_tex_size,
             unpack_textures=args.unpack_textures,
             animations=getattr(args, "animations", None),
+            strip_root_motion=getattr(args, "strip_root_motion", False),
+            combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
         )
         fbx_path = bundle_dir / f"{safe_disp}.fbx"
         tmp_blend = bundle_dir / f"{safe_disp}.blend"
@@ -377,6 +385,8 @@ def _cmd_export_ue5(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             enable_detail_nodes=True,
             export_fbx=fbx_path,
             build_control_rig=not getattr(args, "no_control_rig", False),
+            combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
+            strip_root_motion=getattr(args, "strip_root_motion", False),
         )
         print(f"Success! Run inside Unreal Engine 5 (Tools -> Execute Python Script):")
         print(f"  {bundle_dir / 'ue5_import_machine.py'}")
@@ -791,6 +801,8 @@ def _cmd_characters(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                     unpack_textures=args.unpack_textures,
                     asset_kind="character",
                     animations=getattr(args, "animations", None),
+                    strip_root_motion=getattr(args, "strip_root_motion", False),
+                    combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
                 )
                 print(f"Exported character bundle -> {out_dir}")
                 return 0
@@ -806,6 +818,8 @@ def _cmd_characters(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                     unpack_textures=args.unpack_textures,
                     asset_kind="character",
                     animations=getattr(args, "animations", None),
+                    strip_root_motion=getattr(args, "strip_root_motion", False),
+                    combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
                 )
                 fbx_out = out_dir / f"{safe_name}.fbx"
                 blend_tmp = out_dir / f"{safe_name}.blend"
@@ -816,6 +830,8 @@ def _cmd_characters(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                     config=cfg,
                     export_fbx=fbx_out,
                     build_control_rig=not getattr(args, "no_control_rig", False),
+                    combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
+                    strip_root_motion=getattr(args, "strip_root_motion", False),
                 )
                 print(f"Success! UE5 Character Importer: {out_dir / 'ue5_import_character.py'}")
                 return 0
@@ -833,6 +849,8 @@ def _cmd_characters(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                 unpack_textures=args.unpack_textures,
                 asset_kind="character",
                 animations=getattr(args, "animations", None),
+                strip_root_motion=getattr(args, "strip_root_motion", False),
+                combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
             )
             fbx_out = (bdir / f"{safe_name}.fbx") if args.export_fbx else None
             print(f"[3/3] Building ready-to-pose Blender 5.3 character rig -> {out_blend}")
@@ -843,6 +861,8 @@ def _cmd_characters(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                 pack_textures=args.pack,
                 export_fbx=fbx_out,
                 build_control_rig=not getattr(args, "no_control_rig", False),
+                combine_animations_fbx=getattr(args, "combine_anims_fbx", False),
+                strip_root_motion=getattr(args, "strip_root_motion", False),
             )
             print(f"Success! Open directly in Blender 5.3: {out_blend}")
             return 0
@@ -1116,6 +1136,7 @@ def _cmd_animations(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                 asset_kind=akind,
                 animations_spec=spec,
                 gender=gender,
+                strip_root_motion=getattr(args, "strip_root_motion", False),
             )
             manifest = json.loads((out_dir / "assembly.json").read_text(encoding="utf-8"))
             n_exp = len(manifest.get("animations", ()))
@@ -1240,6 +1261,8 @@ def main(argv: list[str] | None = None) -> int:
     p_b.add_argument("--no-broken-states", action="store_true")
     p_b.add_argument("--unpack-textures", action="store_true", help="Unpack TextureSets into individual semantic PNG maps instead of native game-packed textures")
     p_b.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement,jump', N diverse clips (e.g. '10'), or comma-separated ObjectIds")
+    p_b.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_b.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_b.add_argument("--max-tex-size", type=int, default=None)
     p_b.add_argument("--out", default=None)
 
@@ -1251,6 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bl.add_argument("--no-detail", action="store_true")
     p_bl.add_argument("--no-control-rig", action="store_true", help="Skip automatic non-destructive IK/FK Control Rig generation")
     p_bl.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
+    p_bl.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_bl.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_bl.add_argument("--unpack-textures", action="store_true", help="Unpack TextureSets into individual semantic PNG maps instead of native game-packed textures")
     p_bl.add_argument("--pack", action="store_true", help="Pack textures inside .blend")
     p_bl.add_argument("--export-fbx", action="store_true", help="Also export a UE5-ready rigged .fbx alongside ue5_import_machine.py")
@@ -1264,6 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ue.add_argument("--no-broken-states", action="store_true")
     p_ue.add_argument("--no-control-rig", action="store_true")
     p_ue.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
+    p_ue.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_ue.add_argument("--combine-anims-fbx", action="store_true", help="Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_ue.add_argument("--unpack-textures", action="store_true", help="Unpack semantic PNG maps instead of native packed textures")
     p_ue.add_argument("--max-tex-size", type=int, default=None)
     p_ue.add_argument("--out", default=None)
@@ -1282,6 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_an_pk.add_argument("--machine", default="", help="Machine name, codename, or 'group:idx'")
     p_an_pk.add_argument("--character", default="", help="Character name/gender (e.g. Aloy, female, male)")
     p_an_pk.add_argument("--animations", default="all", help="Animation selection: 'all', 'category:combat', 'category:movement,jump', N clips, or comma-separated ObjectIds")
+    p_an_pk.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
     p_an_pk.add_argument("--out", default=None, help="Output directory for assembly.json + animations.npz")
 
     p_im = sub.add_parser("inspect-material", help="Deep-analyze a RenderEffectResource & export UE5/HLSL reports")
@@ -1378,6 +1406,8 @@ def main(argv: list[str] | None = None) -> int:
         p_cx.add_argument("--hair-lod", type=int, default=2, help="HairResource LOD (0=ultra, 2=balanced default, 3=light)")
         p_cx.add_argument("--lod", type=int, default=0)
         p_cx.add_argument("--animations", default=None, help="Include HFW humanoid animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
+        p_cx.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+        p_cx.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
         p_cx.add_argument("--no-control-rig", action="store_true", help="Skip automatic non-destructive IK/FK Control Rig generation")
         p_cx.add_argument("--unpack-textures", action="store_true")
         p_cx.add_argument("--max-tex-size", type=int, default=None)

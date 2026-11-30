@@ -841,6 +841,8 @@
           export_fbx: Boolean(exportFbx),
           build_control_rig: $("#chk-ctrl-rig") ? $("#chk-ctrl-rig").checked : true,
           animations: resolveAnimSpec("#m-anim-mode"),
+          combine_animations_fbx: $("#chk-combine-anims-fbx") ? $("#chk-combine-anims-fbx").checked : false,
+          strip_root_motion: $("#chk-strip-root-motion") ? $("#chk-strip-root-motion").checked : false,
         }),
       });
       pollUnifiedExport(resp.job_id);
@@ -871,6 +873,8 @@
           export_fbx: Boolean(exportFbx),
           build_control_rig: $("#ch-chk-ctrl-rig") ? $("#ch-chk-ctrl-rig").checked : true,
           animations: resolveAnimSpec("#ch-anim-mode"),
+          combine_animations_fbx: $("#ch-chk-combine-anims-fbx") ? $("#ch-chk-combine-anims-fbx").checked : false,
+          strip_root_motion: $("#ch-chk-strip-root-motion") ? $("#ch-chk-strip-root-motion").checked : false,
         }),
       });
       pollUnifiedExport(resp.job_id);

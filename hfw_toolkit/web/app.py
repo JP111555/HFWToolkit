@@ -65,6 +65,8 @@ class ExportBlendRequest(BaseModel):
     export_fbx: bool = False
     build_control_rig: bool = True
     animations: str | int | list[str] | None = None
+    combine_animations_fbx: bool = False
+    strip_root_motion: bool = False
     max_texture_size: int | None = None
 
 
@@ -137,6 +139,8 @@ class ExportCharacterRequest(BaseModel):
     export_fbx: bool = False
     build_control_rig: bool = True
     animations: str | int | list[str] | None = None
+    combine_animations_fbx: bool = False
+    strip_root_motion: bool = False
     max_texture_size: int | None = None
 
 
@@ -673,6 +677,8 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
                     max_texture_size=req.max_texture_size,
                     unpack_textures=req.unpack_textures,
                     animations=req.animations,
+                    strip_root_motion=req.strip_root_motion,
+                    combine_animations_fbx=req.combine_animations_fbx,
                 )
                 state.export_jobs[job_id]["message"] = f"Building {out_blend.name}{' + UE5 FBX' if req.export_fbx else ''} in Blender..."
                 build_blend_headless(
@@ -683,13 +689,21 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
                     enable_detail_nodes=req.enable_detail_nodes,
                     export_fbx=fbx_out,
                     build_control_rig=req.build_control_rig,
+                    combine_animations_fbx=req.combine_animations_fbx,
+                    strip_root_motion=req.strip_root_motion,
                 )
+                fbx_mode_tags = []
+                if req.combine_animations_fbx:
+                    fbx_mode_tags.append("All-in-One FBX: Rig + Embedded Textures + Anims")
+                if req.strip_root_motion:
+                    fbx_mode_tags.append("In-Place")
+                tag_str = f" [{', '.join(fbx_mode_tags)}]" if fbx_mode_tags else ""
                 state.export_jobs[job_id] = {
                     "status": "done",
                     "message": (
-                        f"Exported UE5 Rig + Animated Shaders -> {bdir / 'ue5_import_machine.py'}"
+                        f"Exported UE5{tag_str} -> {fbx_out if req.combine_animations_fbx else (bdir / 'ue5_import_machine.py')}"
                         if req.export_fbx
-                        else f"Exported {out_blend.name} ({len(asm.parts)} parts, {len(asm.materials)} materials)"
+                        else f"Exported {out_blend.name}{tag_str} ({len(asm.parts)} parts, {len(asm.materials)} materials)"
                     ),
                     "output_blend": str(out_blend),
                     "bundle_dir": str(bdir),
@@ -1254,6 +1268,8 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
                     unpack_textures=req.unpack_textures,
                     asset_kind="character",
                     animations=req.animations,
+                    strip_root_motion=req.strip_root_motion,
+                    combine_animations_fbx=req.combine_animations_fbx,
                 )
                 state.export_jobs[job_id]["message"] = f"Building unified rig {out_blend.name}{' + UE5 FBX' if req.export_fbx else ''} in Blender..."
                 build_blend_headless(
@@ -1264,13 +1280,21 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
                     enable_detail_nodes=False,
                     export_fbx=fbx_out,
                     build_control_rig=req.build_control_rig,
+                    combine_animations_fbx=req.combine_animations_fbx,
+                    strip_root_motion=req.strip_root_motion,
                 )
+                fbx_mode_tags = []
+                if req.combine_animations_fbx:
+                    fbx_mode_tags.append("All-in-One FBX: Rig + Embedded Textures + Anims")
+                if req.strip_root_motion:
+                    fbx_mode_tags.append("In-Place")
+                tag_str = f" [{', '.join(fbx_mode_tags)}]" if fbx_mode_tags else ""
                 state.export_jobs[job_id] = {
                     "status": "done",
                     "message": (
-                        f"Exported UE5 Rigged Character -> {bdir / 'ue5_import_character.py'}"
+                        f"Exported UE5 Character{tag_str} -> {fbx_out if req.combine_animations_fbx else (bdir / 'ue5_import_character.py')}"
                         if req.export_fbx
-                        else f"Exported {out_blend.name} ({len(asm.skeleton.joints)} unified joints, {len(asm.parts)} segments, {len(asm.materials)} materials)"
+                        else f"Exported {out_blend.name}{tag_str} ({len(asm.skeleton.joints)} unified joints, {len(asm.parts)} segments, {len(asm.materials)} materials)"
                     ),
                     "output_blend": str(out_blend),
                     "bundle_dir": str(bdir),

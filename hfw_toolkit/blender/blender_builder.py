@@ -9,6 +9,7 @@ Can be executed both:
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -6041,9 +6042,457 @@ def import_bundle_into_scene(
     return arm_obj
 
 
+def _iter_action_fcurves(act: Any):
+    """Yield every F-Curve in a Blender 4.x legacy Action or Blender 5.0+ layered/slotted Action."""
+    if hasattr(act, "layers") and act.layers:
+        for layer in act.layers:
+            for strip in getattr(layer, "strips", ()):
+                for cb in getattr(strip, "channelbags", ()):
+                    yield from cb.fcurves
+    elif hasattr(act, "fcurves"):
+        yield from act.fcurves
+
+
+def _strip_root_motion_on_actions(arm_obj: Any, actions: list[Any]) -> int:
+    """Zero root-bone translation F-curves across `actions` so machines/characters animate cleanly in-place."""
+    if arm_obj is None or arm_obj.type != "ARMATURE" or not actions:
+        return 0
+    root_names = {
+        b.name
+        for b in arm_obj.data.bones
+        if not b.name.startswith(("CTRL_", "MCH_", "ORG_"))
+        and not any(tok in b.name.lower() for tok in ("hip", "pelvis", "cog"))
+        and (b.parent is None or b.name.lower() in ("rootbone", "root"))
+    }
+    if not root_names:
+        return 0
+    target_paths = {f'pose.bones["{rn}"].location' for rn in root_names}
+    stripped = 0
+    for act in actions:
+        touched = False
+        for fc in _iter_action_fcurves(act):
+            if fc.data_path in target_paths:
+                for kp in fc.keyframe_points:
+                    kp.co.y = 0.0
+                    kp.handle_left.y = 0.0
+                    kp.handle_right.y = 0.0
+                fc.update()
+                touched = True
+        if touched:
+            stripped += 1
+    for rn in root_names:
+        pb = arm_obj.pose.bones.get(rn)
+        if pb is not None:
+            pb.location = (0.0, 0.0, 0.0)
+    return stripped
+
+
+def _write_numpy_png_via_blender(arr_rgba_u8: np.ndarray, out_path: Path) -> bool:
+    """Save an (H, W, 4) uint8 RGBA image (top-to-bottom) as PNG using Blender's built-in image API (zero PIL dep)."""
+    try:
+        h, w = int(arr_rgba_u8.shape[0]), int(arr_rgba_u8.shape[1])
+        # Blender Image.pixels stores bottom-to-top float32 RGBA
+        flipped = np.flipud(arr_rgba_u8).astype(np.float32) * (1.0 / 255.0)
+        img = bpy.data.images.new(name=f"_tmp_{out_path.stem}", width=w, height=h, alpha=True)
+        try:
+            img.pixels.foreach_set(flipped.ravel())
+            img.filepath_raw = str(out_path.resolve())
+            img.file_format = "PNG"
+            img.save()
+        finally:
+            bpy.data.images.remove(img)
+        return out_path.is_file()
+    except Exception:
+        return False
+
+
+def _load_image_rgba_u8_via_blender(src_path: Path) -> np.ndarray | None:
+    """Load an image file into a top-to-bottom (H, W, 4) uint8 numpy array via Blender's Image API."""
+    if not src_path.is_file():
+        return None
+    img = None
+    try:
+        img = bpy.data.images.load(str(src_path.resolve()), check_existing=False)
+        w, h = int(img.size[0]), int(img.size[1])
+        if w <= 0 or h <= 0:
+            return None
+        buf = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+        arr = np.clip(buf.reshape((h, w, 4)) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        return np.flipud(arr)
+    except Exception:
+        return None
+    finally:
+        if img is not None:
+            try:
+                bpy.data.images.remove(img)
+            except Exception:
+                pass
+
+
+def _prepare_fbx_embeddable_materials(
+    manifest: dict[str, Any],
+    tex_dir: Path,
+    temp_dir: Path,
+) -> int:
+    """Convert scene materials in-memory to direct Principled BSDF graphs so Blender's FBX exporter embeds 100% of textures!
+
+    MUST only be called AFTER saving `out.blend` (so the `.blend` file preserves its full Decima node graphs!).
+    Converts Decima packed maps (`NMT` RG -> true 3-channel normal, `Smoothness` -> `1 - Smoothness` Roughness,
+    `Reflectance` -> Metallic) into clean standard PBR PNGs in `temp_dir` and links them directly to
+    `Principled BSDF` sockets so `bpy.ops.export_scene.fbx(path_mode='COPY', embed_textures=True)` embeds every map!
+    """
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    mats_meta: dict[str, dict[str, Any]] = manifest.get("materials") or {}
+    loaded_src_cache: dict[str, np.ndarray | None] = {}
+    derived_file_cache: dict[tuple[str, str], Path | None] = {}
+    img_cache: dict[tuple[str, str], Any] = {}
+
+    def _get_src_rgba(fname: str) -> np.ndarray | None:
+        if not fname:
+            return None
+        if fname not in loaded_src_cache:
+            loaded_src_cache[fname] = _load_image_rgba_u8_via_blender(tex_dir / fname)
+        return loaded_src_cache[fname]
+
+    def _derive_png(src_fname: str, kind: str, lane_map: dict[str, int] | None = None) -> Path | None:
+        """Build a clean standard PBR PNG (3-ch Normal, Roughness, Metallic, Alpha) once per unique texture."""
+        key = (src_fname, kind)
+        if key in derived_file_cache:
+            return derived_file_cache[key]
+        src_p = tex_dir / src_fname
+        if not src_fname or not src_p.is_file():
+            derived_file_cache[key] = None
+            return None
+        if kind in ("direct_color", "direct_normal", "direct_emissive"):
+            derived_file_cache[key] = src_p
+            return src_p
+
+        arr = _get_src_rgba(src_fname)
+        if arr is None:
+            derived_file_cache[key] = None
+            return None
+        h, w = arr.shape[0], arr.shape[1]
+        stem = re.sub(r"[^A-Za-z0-9_\-]+", "_", Path(src_fname).stem)[:48]
+        out_p = temp_dir / f"{stem}_{kind}.png"
+        if out_p.is_file():
+            derived_file_cache[key] = out_p
+            return out_p
+
+        lm = lane_map or {}
+        if kind == "reconstruct_normal":
+            r_ch = lm.get("R", 0)
+            g_ch = lm.get("G", 1)
+            nx = arr[:, :, r_ch].astype(np.float32) * (2.0 / 255.0) - 1.0
+            ny = arr[:, :, g_ch].astype(np.float32) * (2.0 / 255.0) - 1.0
+            nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0))
+            out = np.empty((h, w, 4), dtype=np.uint8)
+            out[:, :, 0] = arr[:, :, r_ch]
+            out[:, :, 1] = arr[:, :, g_ch]
+            out[:, :, 2] = np.clip((nz * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            out[:, :, 3] = 255
+        elif kind == "invert_roughness":
+            ch = lm.get("ch", 0)
+            rgh = 255 - arr[:, :, ch]
+            out = np.empty((h, w, 4), dtype=np.uint8)
+            out[:, :, 0] = rgh
+            out[:, :, 1] = rgh
+            out[:, :, 2] = rgh
+            out[:, :, 3] = 255
+        elif kind == "reflectance_to_metallic":
+            ch = lm.get("ch", 0)
+            f0 = arr[:, :, ch].astype(np.float32) * (1.0 / 255.0)
+            met = np.clip((f0 - 0.55) / 0.35, 0.0, 1.0)
+            mu8 = np.clip(met * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            out = np.empty((h, w, 4), dtype=np.uint8)
+            out[:, :, 0] = mu8
+            out[:, :, 1] = mu8
+            out[:, :, 2] = mu8
+            out[:, :, 3] = 255
+        elif kind == "extract_alpha":
+            ch = lm.get("ch", 3)
+            a_u8 = arr[:, :, ch]
+            out = np.empty((h, w, 4), dtype=np.uint8)
+            out[:, :, 0] = a_u8
+            out[:, :, 1] = a_u8
+            out[:, :, 2] = a_u8
+            out[:, :, 3] = 255
+        else:
+            derived_file_cache[key] = None
+            return None
+
+        ok = _write_numpy_png_via_blender(out, out_p)
+        derived_file_cache[key] = out_p if ok else None
+        return derived_file_cache[key]
+
+    def _load_fbx_img(path: Path | None, cspace: str):
+        if path is None or not path.is_file():
+            return None
+        key = (str(path.resolve()), cspace)
+        if key in img_cache:
+            return img_cache[key]
+        try:
+            im = bpy.data.images.load(str(path.resolve()), check_existing=True)
+            try:
+                im.colorspace_settings.name = cspace
+            except Exception:
+                pass
+            img_cache[key] = im
+            return im
+        except Exception:
+            img_cache[key] = None
+            return None
+
+    lane_idx = {"R": 0, "G": 1, "B": 2, "A": 3}
+    embedded_mat_count = 0
+
+    for mat in list(bpy.data.materials):
+        if mat.node_tree is None:
+            continue
+        mid = str(mat.get("hfw_material_id", ""))
+        mmeta = mats_meta.get(mid)
+
+        color_p: Path | None = None
+        normal_p: Path | None = None
+        rough_p: Path | None = None
+        metal_p: Path | None = None
+        emissive_p: Path | None = None
+        alpha_p: Path | None = None
+        base_color_fallback = None
+        emissive_fallback = None
+        alpha_val = 1.0
+        rough_val = 0.45
+        metal_val = 0.0
+
+        if isinstance(mmeta, dict):
+            maps = mmeta.get("maps") or {}
+            packed = mmeta.get("packed_entries") or []
+            titan = mmeta.get("titan_layered") or {}
+            spec = mmeta.get("special_shader") or {}
+
+            allow_alpha = bool(mmeta.get("allow_alpha_cutout", True))
+            layered = mmeta.get("outfit_layered") or {}
+
+            if maps:
+                if maps.get("Color"):
+                    color_p = _derive_png(maps["Color"], "direct_color")
+                nrm_f = maps.get("Normal_DX") or maps.get("Normal_GL") or ""
+                if nrm_f:
+                    normal_p = _derive_png(nrm_f, "direct_normal")
+                if maps.get("Roughness"):
+                    rough_p = _derive_png(maps["Roughness"], "invert_roughness", {"ch": 0})
+                if maps.get("Reflectance"):
+                    metal_p = _derive_png(maps["Reflectance"], "reflectance_to_metallic", {"ch": 0})
+                if maps.get("Incandescence"):
+                    emissive_p = _derive_png(maps["Incandescence"], "direct_emissive")
+                if allow_alpha and maps.get("Alpha"):
+                    alpha_p = _derive_png(maps["Alpha"], "extract_alpha", {"ch": 0})
+
+            if packed:
+                for pe in packed:
+                    fn = pe.get("filename") or ""
+                    pk = pe.get("packing") or {}
+                    if not fn:
+                        continue
+                    r_t = pk.get("R", "").split(".")[0]
+                    g_t = pk.get("G", "").split(".")[0]
+                    b_t = pk.get("B", "").split(".")[0]
+                    if color_p is None and r_t == "Color" and g_t == "Color" and b_t == "Color":
+                        color_p = _derive_png(fn, "direct_color")
+                    if emissive_p is None and r_t == "Incandescence" and g_t == "Incandescence" and b_t == "Incandescence":
+                        emissive_p = _derive_png(fn, "direct_emissive")
+                    nrm_lanes = {}
+                    for ln, sp in pk.items():
+                        st = sp.split(".")[0]
+                        ch = sp.split(".")[1] if "." in sp else "R"
+                        if st == "Normal" and ch in ("R", "G"):
+                            nrm_lanes[ch] = lane_idx.get(ln, 0)
+                        elif st == "Roughness" and rough_p is None:
+                            rough_p = _derive_png(fn, "invert_roughness", {"ch": lane_idx.get(ln, 0)})
+                        elif st == "Reflectance" and metal_p is None:
+                            metal_p = _derive_png(fn, "reflectance_to_metallic", {"ch": lane_idx.get(ln, 0)})
+                        elif allow_alpha and st == "Alpha" and alpha_p is None:
+                            alpha_p = _derive_png(fn, "extract_alpha", {"ch": lane_idx.get(ln, 3)})
+                    if normal_p is None and "R" in nrm_lanes and "G" in nrm_lanes:
+                        normal_p = _derive_png(fn, "reconstruct_normal", nrm_lanes)
+
+            if layered and layered.get("layers"):
+                if color_p is None and layered.get("macro_color_file"):
+                    color_p = _derive_png(layered["macro_color_file"], "direct_color")
+                if color_p is None and layered.get("mask_file"):
+                    # Bake 8-corner dye palette from 2K RGB mask into a standalone sRGB Base Color PNG!
+                    msk_fn = str(layered["mask_file"])
+                    bake_key = (f"{mid}:{msk_fn}", "outfit_dye_bake")
+                    if bake_key in derived_file_cache:
+                        color_p = derived_file_cache[bake_key]
+                    else:
+                        m_arr = _get_src_rgba(msk_fn)
+                        if m_arr is not None:
+                            lays = layered["layers"][:8]
+                            c_lin = []
+                            for lay in lays:
+                                is_m = bool(lay.get("is_metallic", False))
+                                dl = lay.get("dye_color_linear")
+                                f0 = lay.get("f0_rgb")
+                                rgb = f0 if (is_m and f0 and len(f0) >= 3 and max(f0[:3]) > 0.18) else (dl if (dl and len(dl) >= 3) else [0.35, 0.30, 0.25])
+                                c_lin.append([float(rgb[0]), float(rgb[1]), float(rgb[2])])
+                            while len(c_lin) < 8:
+                                c_lin.append(c_lin[len(c_lin) % max(1, len(c_lin))])
+                            pal = np.array(c_lin, dtype=np.float32)  # (8, 3) linear
+                            # DXIL RGB cube corner indexing: (r,g,b) -> [0,1,2,6,3,5,4,7]
+                            rf = m_arr[:, :, 0].astype(np.float32) * (1.0 / 255.0)
+                            gf = m_arr[:, :, 1].astype(np.float32) * (1.0 / 255.0)
+                            bf = m_arr[:, :, 2].astype(np.float32) * (1.0 / 255.0)
+                            c00 = pal[0] * (1.0 - rf)[..., None] + pal[1] * rf[..., None]
+                            c10 = pal[2] * (1.0 - rf)[..., None] + pal[6] * rf[..., None]
+                            c01 = pal[3] * (1.0 - rf)[..., None] + pal[5] * rf[..., None]
+                            c11 = pal[4] * (1.0 - rf)[..., None] + pal[7] * rf[..., None]
+                            cb0 = c00 * (1.0 - gf)[..., None] + c10 * gf[..., None]
+                            cb1 = c01 * (1.0 - gf)[..., None] + c11 * gf[..., None]
+                            col_lin = np.clip(cb0 * (1.0 - bf)[..., None] + cb1 * bf[..., None], 0.0, 1.0)
+                            col_srgb = np.power(col_lin, 1.0 / 2.2)
+                            out_b = np.empty((m_arr.shape[0], m_arr.shape[1], 4), dtype=np.uint8)
+                            out_b[:, :, :3] = np.clip(col_srgb * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                            out_b[:, :, 3] = 255
+                            safe_mid = re.sub(r"[^A-Za-z0-9_]+", "_", mid or mat.name)[:36]
+                            out_p = temp_dir / f"Outfit_{safe_mid}_CLR.png"
+                            derived_file_cache[bake_key] = out_p if _write_numpy_png_via_blender(out_b, out_p) else None
+                            color_p = derived_file_cache[bake_key]
+                if normal_p is None and layered.get("normal_file"):
+                    normal_p = _derive_png(layered["normal_file"], "reconstruct_normal", {"R": 0, "G": 1})
+                if alpha_p is None and layered.get("mask_has_alpha") and layered.get("mask_file"):
+                    alpha_p = _derive_png(layered["mask_file"], "extract_alpha", {"ch": 3})
+
+            if titan and titan.get("corners"):
+                dom_i = int(titan.get("dominant_corner", 0))
+                corners = titan["corners"]
+                c_dom = corners[dom_i] if 0 <= dom_i < len(corners) else corners[0]
+                if color_p is None and c_dom.get("clean_clr_file"):
+                    color_p = _derive_png(c_dom["clean_clr_file"], "direct_color")
+                if normal_p is None and titan.get("macro_nmt_file"):
+                    normal_p = _derive_png(titan["macro_nmt_file"], "reconstruct_normal", {"R": 0, "G": 1})
+                elif normal_p is None and c_dom.get("clean_nmt_file"):
+                    normal_p = _derive_png(c_dom["clean_nmt_file"], "reconstruct_normal", {"R": 0, "G": 1})
+                metal_val = 0.65
+                rough_val = 0.42
+
+            if spec:
+                sk = spec.get("kind", "")
+                if sk in ("machine_eye_glow", "eye_glow"):
+                    ec = spec.get("glow_color") or spec.get("eye_color") or [0.04, 0.56, 1.0]
+                    base_color_fallback = (0.01, 0.02, 0.04, 1.0)
+                    emissive_fallback = (float(ec[0]), float(ec[1]), float(ec[2]), 1.0)
+                    rough_val = 0.05
+                elif sk in ("muscle_cables", "muscle_fiber_overlay", "machine_core_emissive", "muscle_fibers"):
+                    mc = spec.get("glow_color") or spec.get("calm_color") or [0.95, 0.28, 0.02]
+                    base_color_fallback = (0.04, 0.04, 0.05, 1.0)
+                    emissive_fallback = (float(mc[0]), float(mc[1]), float(mc[2]), 1.0)
+                    if normal_p is None and spec.get("braid_file"):
+                        normal_p = _derive_png(spec["braid_file"], "reconstruct_normal", {"R": 0, "G": 1})
+                elif sk == "canister_glow_core":
+                    gc = spec.get("glow_color") or [0.05, 0.48, 1.0]
+                    base_color_fallback = (float(gc[0]) * 0.3, float(gc[1]) * 0.3, float(gc[2]) * 0.3, 1.0)
+                    emissive_fallback = (float(gc[0]), float(gc[1]), float(gc[2]), 1.0)
+                    rough_val = 0.08
+                elif sk in ("canister_glass", "glass_canister"):
+                    tc = spec.get("tint_color") or [0.80, 0.92, 0.91]
+                    base_color_fallback = (float(tc[0]), float(tc[1]), float(tc[2]), 1.0)
+                    rough_val = 0.06
+                    alpha_val = 0.25
+                elif sk == "vfx_overlay_shell":
+                    base_color_fallback = (0.0, 0.0, 0.0, 1.0)
+                    alpha_val = float(spec.get("opacity", 0.0))
+                    rough_val = 0.5
+
+        # Fallback: scan any existing TEX_IMAGE on this material if manifest didn't cover it
+        if color_p is None and normal_p is None and base_color_fallback is None and emissive_fallback is None:
+            for n in mat.node_tree.nodes:
+                if n.type == "TEX_IMAGE" and n.image is not None and n.image.filepath:
+                    fp = Path(bpy.path.abspath(n.image.filepath))
+                    if fp.is_file():
+                        lbl = (n.label or n.image.name).lower()
+                        if "normal" in lbl or "_nmt" in lbl:
+                            if normal_p is None:
+                                normal_p = fp
+                        elif color_p is None:
+                            color_p = fp
+
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+        out_n.location = (420, 0)
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (80, 0)
+        nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
+
+        bsdf.inputs["Roughness"].default_value = rough_val
+        bsdf.inputs["Metallic"].default_value = metal_val
+        if "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = alpha_val
+        if base_color_fallback is not None:
+            bsdf.inputs["Base Color"].default_value = base_color_fallback
+
+        has_any_tex = False
+        if (im := _load_fbx_img(color_p, "sRGB")) is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-360, 320)
+            nt.links.new(tn.outputs["Color"], bsdf.inputs["Base Color"])
+            has_any_tex = True
+        if (im := _load_fbx_img(metal_p, "Non-Color")) is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-360, 60)
+            nt.links.new(tn.outputs["Color"], bsdf.inputs["Metallic"])
+            has_any_tex = True
+        if (im := _load_fbx_img(rough_p, "Non-Color")) is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-360, -200)
+            nt.links.new(tn.outputs["Color"], bsdf.inputs["Roughness"])
+            has_any_tex = True
+        if (im := _load_fbx_img(normal_p, "Non-Color")) is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-560, -480)
+            nm = nt.nodes.new("ShaderNodeNormalMap")
+            nm.location = (-220, -480)
+            nt.links.new(tn.outputs["Color"], nm.inputs["Color"])
+            nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+            has_any_tex = True
+        em_sock = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
+        if (im := _load_fbx_img(emissive_p, "sRGB")) is not None and em_sock is not None:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-360, -760)
+            nt.links.new(tn.outputs["Color"], em_sock)
+            if "Emission Strength" in bsdf.inputs:
+                bsdf.inputs["Emission Strength"].default_value = 2.0
+            has_any_tex = True
+        elif emissive_fallback is not None and em_sock is not None:
+            em_sock.default_value = emissive_fallback
+            if "Emission Strength" in bsdf.inputs:
+                bsdf.inputs["Emission Strength"].default_value = 2.5
+        if (im := _load_fbx_img(alpha_p, "Non-Color")) is not None and "Alpha" in bsdf.inputs:
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = im
+            tn.location = (-360, -1020)
+            nt.links.new(tn.outputs["Color"], bsdf.inputs["Alpha"])
+            has_any_tex = True
+
+        if has_any_tex:
+            embedded_mat_count += 1
+
+    return embedded_mat_count
+
+
 def _cli_main() -> None:
     if "--" not in sys.argv:
-        print("Usage: blender --background --python blender_builder.py -- <bundle_dir> <out.blend> [--pack] [--no-detail] [--no-control-rig] [--export-fbx <out.fbx>]")
+        print(
+            "Usage: blender --background --python blender_builder.py -- <bundle_dir> <out.blend> "
+            "[--pack] [--no-detail] [--no-control-rig] [--export-fbx <out.fbx>] "
+            "[--combine-anims-fbx] [--strip-root-motion]"
+        )
         sys.exit(2)
     args = sys.argv[sys.argv.index("--") + 1 :]
     bundle_dir = Path(args[0])
@@ -6051,6 +6500,8 @@ def _cli_main() -> None:
     pack = "--pack" in args
     enable_detail = "--no-detail" not in args
     build_ctrl = "--no-control-rig" not in args
+    combine_anims_fbx = "--combine-anims-fbx" in args
+    strip_root_motion = "--strip-root-motion" in args
     export_fbx: Path | None = None
     if "--export-fbx" in args:
         idx = args.index("--export-fbx")
@@ -6066,13 +6517,30 @@ def _cli_main() -> None:
         import_animations=True,
     )
 
+    manifest_path = bundle_dir / "assembly.json"
+    mjson: dict[str, Any] = {}
+    if manifest_path.exists():
+        try:
+            mjson = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            mjson = {}
+    if not strip_root_motion and bool(mjson.get("strip_root_motion")):
+        strip_root_motion = True
+    if not combine_anims_fbx and bool(mjson.get("combine_animations_fbx") or mjson.get("all_in_one_fbx")):
+        combine_anims_fbx = True
+
+    if strip_root_motion and arm_obj and arm_obj.type == "ARMATURE":
+        g_acts = [a for a in bpy.data.actions if a.get("hfw_anim_kind") in ("game_def", "baked_def")]
+        n_str = _strip_root_motion_on_actions(arm_obj, g_acts)
+        if n_str:
+            print(f"[HFWToolkit] Stripped root-bone movement (in-place) on {n_str} animation(s).")
+
     out_blend.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out_blend.resolve()))
     print(f"[HFWToolkit] Saved Blender file: {out_blend}")
 
     if export_fbx is not None:
         export_fbx.parent.mkdir(parents=True, exist_ok=True)
-        # Export base SkeletalMesh FBX in clean bind pose using ONLY deform (`DEF`) bones (no CTRL_/MCH_ pollution!)
         prev_action = arm_obj.animation_data.action if (arm_obj and arm_obj.animation_data) else None
         prev_master = float(arm_obj.get("hfw_rig_master", 0.0)) if arm_obj else 0.0
         if arm_obj and arm_obj.type == "ARMATURE":
@@ -6085,44 +6553,148 @@ def _cli_main() -> None:
             arm_obj.update_tag()
             bpy.context.view_layer.update()
 
-        bpy.ops.object.select_all(action="DESELECT")
-        for obj in bpy.context.scene.objects:
-            if not obj.hide_viewport and not obj.hide_render:
-                obj.select_set(True)
-        try:
-            fbx_kwargs: dict[str, Any] = dict(
-                filepath=str(export_fbx.resolve()),
-                use_selection=True,
-                object_types={"ARMATURE", "MESH"},
-                use_armature_deform_only=True,
-                add_leaf_bones=False,
-                bake_anim=False,
-                mesh_smooth_type="FACE",
-                path_mode="COPY",
-                embed_textures=False,
-            )
-            try:
-                bpy.ops.export_scene.fbx(**fbx_kwargs, colors_type="LINEAR")
-            except TypeError:
-                bpy.ops.export_scene.fbx(**fbx_kwargs)
-            print(f"[HFWToolkit] Saved UE5-ready rigged FBX: {export_fbx}")
-        except Exception as exc:
-            print(f"[HFWToolkit] Warning: FBX export failed ({exc})")
+        game_acts = (
+            [a for a in bpy.data.actions if a.get("hfw_anim_kind") in ("game_def", "baked_def")]
+            if (arm_obj and arm_obj.type == "ARMATURE")
+            else []
+        )
+        fbx_name_by_aid: dict[str, str] = {}
+        for am in mjson.get("animations") or ():
+            fbx_name_by_aid[str(am.get("anim_id", ""))] = str(am.get("fbx_filename", ""))
 
-        # Export any imported HFW game animations as UE5-ready skeletal `.fbx` clips in `animations/`!
-        if arm_obj and arm_obj.type == "ARMATURE":
-            game_acts = [a for a in bpy.data.actions if a.get("hfw_anim_kind") in ("game_def", "baked_def")]
-            if game_acts:
+        if combine_anims_fbx:
+            # ALL-IN-ONE FBX MODE: Rig + Meshes + Embedded PBR Textures + ALL Animation Takes baked into ONE `.fbx`!
+            import shutil
+
+            anim_dir = export_fbx.parent / "animations"
+            if anim_dir.is_dir():
+                for old_fbx in anim_dir.glob("*.fbx"):
+                    try:
+                        old_fbx.unlink()
+                    except Exception:
+                        pass
+
+            # 1. Convert materials in-memory to direct Principled BSDF graphs so Blender embeds 100% of textures!
+            temp_tex_dir = export_fbx.parent / "_tmp_fbx_embed_tex"
+            n_emb_mats = _prepare_fbx_embeddable_materials(mjson, bundle_dir / "textures", temp_tex_dir)
+
+            # 2. Push all HFW game animations onto clean NLA tracks so each clip exports as a named FBX Take!
+            added_tracks = []
+            if arm_obj and arm_obj.type == "ARMATURE" and game_acts:
+                ad = arm_obj.animation_data or arm_obj.animation_data_create()
+                ad.action = None
+                for pb in arm_obj.pose.bones:
+                    pb.matrix_basis = Matrix.Identity(4)
+                used_take_names: set[str] = set()
+                for act in game_acts:
+                    aid = str(act.get("hfw_anim_id", ""))
+                    raw_fn = fbx_name_by_aid.get(aid) or act.name
+                    take_nm = Path(raw_fn).stem
+                    if take_nm.startswith("HFW_"):
+                        take_nm = take_nm[4:]
+                    base_nm = take_nm or "Anim"
+                    suffix = 1
+                    while take_nm in used_take_names:
+                        suffix += 1
+                        take_nm = f"{base_nm}_{suffix}"
+                    used_take_names.add(take_nm)
+
+                    f0, f1 = act.frame_range
+                    f_start = int(round(f0))
+                    f_end = max(f_start + 1, int(round(f1)))
+                    tr = ad.nla_tracks.new()
+                    tr.name = take_nm
+                    st = tr.strips.new(take_nm, f_start, act)
+                    st.name = take_nm
+                    st.action_frame_start = float(f0)
+                    st.action_frame_end = float(max(f0 + 1.0, f1))
+                    st.frame_start = float(f_start)
+                    st.frame_end = float(f_end)
+                    if hasattr(st, "action_slot") and hasattr(act, "slots") and len(act.slots) > 0:
+                        try:
+                            st.action_slot = act.slots[0]
+                        except Exception:
+                            pass
+                    tr.mute = False
+                    added_tracks.append(tr)
+
+            # 3. Export ONE self-contained FBX with Rig + Meshes + Embedded Textures + ALL Animations!
+            bpy.ops.object.select_all(action="DESELECT")
+            for obj in bpy.context.scene.objects:
+                if not obj.hide_viewport and not obj.hide_render:
+                    obj.select_set(True)
+            if arm_obj is not None:
+                bpy.context.view_layer.objects.active = arm_obj
+
+            try:
+                fbx_kwargs: dict[str, Any] = dict(
+                    filepath=str(export_fbx.resolve()),
+                    use_selection=True,
+                    object_types={"ARMATURE", "MESH"},
+                    use_armature_deform_only=True,
+                    add_leaf_bones=False,
+                    bake_anim=bool(added_tracks),
+                    bake_anim_use_all_bones=True,
+                    bake_anim_use_nla_strips=bool(added_tracks),
+                    bake_anim_use_all_actions=False,
+                    bake_anim_force_startend_keying=True,
+                    bake_anim_simplify_factor=0.01,
+                    mesh_smooth_type="FACE",
+                    path_mode="COPY",
+                    embed_textures=True,
+                )
+                try:
+                    bpy.ops.export_scene.fbx(**fbx_kwargs, colors_type="LINEAR")
+                except TypeError:
+                    bpy.ops.export_scene.fbx(**fbx_kwargs)
+                print(
+                    f"[HFWToolkit] Saved All-in-One UE5 FBX (Rig + Meshes + {n_emb_mats} textured mats + "
+                    f"{len(added_tracks)} animation take(s), strip_root_motion={strip_root_motion}): {export_fbx}"
+                )
+            except Exception as exc:
+                print(f"[HFWToolkit] Warning: All-in-One FBX export failed ({exc})")
+            finally:
+                if arm_obj and arm_obj.animation_data:
+                    for tr in reversed(added_tracks):
+                        try:
+                            arm_obj.animation_data.nla_tracks.remove(tr)
+                        except Exception:
+                            pass
+                if temp_tex_dir.exists():
+                    shutil.rmtree(temp_tex_dir, ignore_errors=True)
+        else:
+            # Standard UE5 Pipeline: Clean Bind-Pose SkeletalMesh FBX + Individual `animations/*.fbx` clips!
+            bpy.ops.object.select_all(action="DESELECT")
+            for obj in bpy.context.scene.objects:
+                if not obj.hide_viewport and not obj.hide_render:
+                    obj.select_set(True)
+            try:
+                fbx_kwargs = dict(
+                    filepath=str(export_fbx.resolve()),
+                    use_selection=True,
+                    object_types={"ARMATURE", "MESH"},
+                    use_armature_deform_only=True,
+                    add_leaf_bones=False,
+                    bake_anim=False,
+                    mesh_smooth_type="FACE",
+                    path_mode="COPY",
+                    embed_textures=False,
+                )
+                try:
+                    bpy.ops.export_scene.fbx(**fbx_kwargs, colors_type="LINEAR")
+                except TypeError:
+                    bpy.ops.export_scene.fbx(**fbx_kwargs)
+                print(f"[HFWToolkit] Saved UE5-ready rigged FBX: {export_fbx}")
+            except Exception as exc:
+                print(f"[HFWToolkit] Warning: FBX export failed ({exc})")
+
+            if arm_obj and arm_obj.type == "ARMATURE" and game_acts:
                 cr_mod = _load_control_rig_module()
                 anim_dir = export_fbx.parent / "animations"
                 anim_dir.mkdir(parents=True, exist_ok=True)
-                manifest_path = bundle_dir / "assembly.json"
-                fbx_name_by_aid: dict[str, str] = {}
-                if manifest_path.exists():
+                for old_fbx in anim_dir.glob("*.fbx"):
                     try:
-                        mjson = json.loads(manifest_path.read_text(encoding="utf-8"))
-                        for am in mjson.get("animations") or ():
-                            fbx_name_by_aid[str(am.get("anim_id", ""))] = str(am.get("fbx_filename", ""))
+                        old_fbx.unlink()
                     except Exception:
                         pass
 
