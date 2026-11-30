@@ -66,7 +66,9 @@ from hfw_toolkit.extract.machine_assembler import (
     MachineAssembly,
     MachineVariantOption,
     assemble_machine,
+    discover_horus_variants_dynamic,
     discover_machine_variants,
+    is_horus_entity,
     resolve_machine_entity_id,
 )
 from hfw_toolkit.extract.materials import MaterialInfo, TechniqueInfo, TextureBindingInfo, VariableBindingInfo, parse_material
@@ -142,6 +144,7 @@ __all__ = [
     "discover_all_characters",
     "discover_dev_directory_assets",
     "discover_entity_animations",
+    "discover_horus_variants_dynamic",
     "discover_music_cues",
     "discover_machine_variants",
     "encode_audio_bytes",
@@ -152,6 +155,7 @@ __all__ = [
     "extract_skeleton",
     "extract_voiceline_group_items",
     "has_pyav",
+    "is_horus_entity",
     "load_all_voice_names",
     "normalize_animation_category",
     "parse_ea08_header",

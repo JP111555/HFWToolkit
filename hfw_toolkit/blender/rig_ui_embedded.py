@@ -34,6 +34,81 @@ def _all_bcolls(arm):
     return getattr(arm.data, "collections_all", arm.data.collections)
 
 
+def _set_pbone_selected(pb, selected: bool) -> None:
+    """Version-safe PoseBone selection across Blender 4.2–5.3+ (Bone.select was removed in 5.0)."""
+    if hasattr(pb, "select"):
+        pb.select = selected
+    bone = getattr(pb, "bone", None)
+    if bone is not None and hasattr(bone, "select"):
+        bone.select = selected
+
+
+def _unhide_bone_and_collections(arm, bone_names) -> None:
+    """Ensure every target bone and its full BoneCollection ancestor chain are visible BEFORE selecting."""
+    target_set = set(bone_names)
+    if not target_set:
+        return
+    for bc in _all_bcolls(arm):
+        if any(nm in bc.bones for nm in target_set):
+            cur = bc
+            while cur is not None:
+                if not cur.is_visible:
+                    cur.is_visible = True
+                cur = getattr(cur, "parent", None)
+    pbones = arm.pose.bones
+    for nm in target_set:
+        pb = pbones.get(nm)
+        if pb is None:
+            continue
+        if hasattr(pb, "hide") and pb.hide:
+            pb.hide = False
+        bone = getattr(pb, "bone", None)
+        if bone is not None and hasattr(bone, "hide") and bone.hide:
+            bone.hide = False
+
+
+def _ensure_pose_mode(arm, context) -> bool:
+    """Safely switch `arm` into Pose Mode even if a child mesh or Edit Mode is currently active."""
+    if arm is None or arm.type != "ARMATURE":
+        return False
+    try:
+        if arm.hide_viewport:
+            arm.hide_viewport = False
+        if arm.hide_get():
+            arm.hide_set(False)
+    except Exception:
+        pass
+    if context.active_object is arm and context.mode == "POSE":
+        return True
+    if context.mode != "OBJECT":
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+    try:
+        context.view_layer.objects.active = arm
+    except Exception:
+        return False
+    try:
+        arm.select_set(True)
+    except Exception:
+        pass
+    if context.mode != "POSE":
+        try:
+            bpy.ops.object.mode_set(mode="POSE")
+        except Exception:
+            return False
+    return context.mode == "POSE"
+
+
+def _exit_edit_armature_if_needed(arm, context) -> None:
+    if context.active_object is arm and context.mode == "EDIT_ARMATURE":
+        try:
+            bpy.ops.object.mode_set(mode="POSE")
+        except Exception:
+            pass
+
+
 def _read_meta(arm) -> tuple[dict, dict[str, str]]:
     meta = {}
     raw = arm.get("hfw_ctrl_rig_meta")
@@ -364,7 +439,7 @@ class HFW_OT_NativeSetMode(bpy.types.Operator):
     bl_idname = "hfw_rig.set_mode"
     bl_label = "Set Rig Mode"
     bl_options = {"REGISTER", "UNDO"}
-    to_rig: bpy.props.BoolProperty(default=True)
+    to_rig: bpy.props.BoolProperty(default=True, options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
@@ -385,6 +460,7 @@ class HFW_OT_NativeResetPose(bpy.types.Operator):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
+        _exit_edit_armature_if_needed(arm, context)
         for pb in arm.pose.bones:
             if pb.name.startswith("CTRL_"):
                 pb.matrix_basis = Matrix.Identity(4)
@@ -404,13 +480,14 @@ class HFW_OT_NativeSwitchIKFK(bpy.types.Operator):
     bl_idname = "hfw_rig.switch_ik_fk"
     bl_label = "Switch IK / FK (Auto-Snap)"
     bl_options = {"REGISTER", "UNDO"}
-    group: bpy.props.StringProperty(default="legs")
-    to_ik: bpy.props.BoolProperty(default=True)
+    group: bpy.props.StringProperty(default="legs", options={"SKIP_SAVE"})
+    to_ik: bpy.props.BoolProperty(default=True, options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
+        _exit_edit_armature_if_needed(arm, context)
         pmap = {
             "torso": "hfw_ik_fk_torso", "head": "hfw_ik_fk_head", "spline": "hfw_ik_fk_spline",
             "legs": "hfw_ik_fk_legs", "front_legs": "hfw_ik_fk_front_legs",
@@ -430,52 +507,101 @@ class HFW_OT_NativeSwitchIKFK(bpy.types.Operator):
 class HFW_OT_NativeSelectBones(bpy.types.Operator):
     bl_idname = "hfw_rig.select_bones"
     bl_label = "Select Rig Controls"
+    bl_description = "Select the target HFW Control Rig handle(s) in Pose Mode and reveal their bone layer"
     bl_options = {"REGISTER", "UNDO"}
-    bone_names_csv: bpy.props.StringProperty(default="")
-    group: bpy.props.StringProperty(default="")
+    bone_names_csv: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})
+    group: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
-        meta, slots = _read_meta(arm)
+        meta, _ = _read_meta(arm)
+        pbones = arm.pose.bones
         if self.bone_names_csv:
-            names = [n.strip() for n in self.bone_names_csv.split(",") if n.strip() in arm.pose.bones]
+            raw_names = [n.strip() for n in self.bone_names_csv.split(",") if n.strip()]
         else:
             g = self.group
             if g == "chest":
-                names = [meta.get("chest_ctrl") or "CTRL_Chest"]
+                use_fk_ch = (
+                    bool(meta.get("torso_ik"))
+                    and float(arm.get("hfw_ik_fk_torso", 1.0)) < 0.5
+                    and "CTRL_FK_Chest" in pbones
+                )
+                if use_fk_ch:
+                    raw_names = ["CTRL_FK_Chest"]
+                else:
+                    cc = meta.get("chest_ctrl") or "CTRL_Chest"
+                    raw_names = [cc] if cc in pbones else (["CTRL_FK_Chest"] if "CTRL_FK_Chest" in pbones else [])
             elif g == "head":
-                names = ["CTRL_IK_Head" if float(arm.get("hfw_ik_fk_head", 0.0)) >= 0.5 else "CTRL_Head"]
+                use_ik_hd = (
+                    bool(meta.get("head_ik"))
+                    and float(arm.get("hfw_ik_fk_head", 0.0)) >= 0.5
+                    and "CTRL_IK_Head" in pbones
+                )
+                if use_ik_hd:
+                    raw_names = ["CTRL_IK_Head"]
+                elif "CTRL_Head" in pbones:
+                    raw_names = ["CTRL_Head"]
+                elif "CTRL_IK_Head" in pbones:
+                    raw_names = ["CTRL_IK_Head"]
+                else:
+                    raw_names = []
+            elif g == "spine":
+                raw_names = list(meta.get("spine_ctrls") or [])
+            elif g == "neck":
+                raw_names = list(meta.get("neck_ctrls") or [])
             elif g == "spline":
-                names = [kn["ctrl"] for sp in (meta.get("spline_ik") or []) for kn in (sp.get("knots") or [])]
+                raw_names = [
+                    kn["ctrl"]
+                    for sp in (meta.get("spline_ik") or [])
+                    for kn in (sp.get("knots") or [])
+                    if kn.get("ctrl")
+                ]
+                if not raw_names:
+                    raw_names = list(meta.get("spline_ctrls") or [])
             elif g == "slide":
-                names = [sp.get("slide_ctrl", "") for sp in (meta.get("spline_ik") or []) if sp.get("slide_ctrl")]
+                raw_names = [
+                    sp.get("slide_ctrl", "")
+                    for sp in (meta.get("spline_ik") or [])
+                    if sp.get("slide_ctrl")
+                ]
             elif g == "curls":
-                names = list(meta.get("curl_ctrls") or [])
+                raw_names = list(meta.get("curl_ctrls") or [])
             elif g == "tail":
-                names = list(meta.get("tail_ctrls") or [])
+                raw_names = list(meta.get("tail_ctrls") or [])
             elif g == "wings":
-                names = list(meta.get("wing_ik_ctrls") if float(arm.get("hfw_ik_fk_wings", 0.0)) >= 0.5 else (meta.get("wing_ctrls") or []))
+                if float(arm.get("hfw_ik_fk_wings", 0.0)) >= 0.5 and meta.get("wing_ik_ctrls"):
+                    raw_names = list(meta.get("wing_ik_ctrls") or [])
+                else:
+                    raw_names = list(meta.get("wing_ctrls") or meta.get("wing_ik_ctrls") or [])
             else:
-                names = list(meta.get("spine_ctrls") or [])
-            names = [n for n in names if n in arm.pose.bones]
+                raw_names = list(meta.get("spine_ctrls") or [])
+        names = list(dict.fromkeys(n for n in raw_names if n in pbones))
         if not names:
+            target_lbl = self.group or self.bone_names_csv or "control"
+            self.report({"WARNING"}, f"No '{target_lbl}' control bones found on '{arm.name}'.")
             return {"CANCELLED"}
-        context.view_layer.objects.active = arm
-        if context.mode != "POSE":
-            bpy.ops.object.mode_set(mode="POSE")
+        if not _ensure_pose_mode(arm, context):
+            self.report({"WARNING"}, f"Could not enter Pose Mode on '{arm.name}'.")
+            return {"CANCELLED"}
+        # Unhide collections (full ancestor chain) & bone hide flags BEFORE selecting!
+        _unhide_bone_and_collections(arm, names)
+        name_set = set(names)
         for pb in arm.pose.bones:
-            sel = pb.name in names
-            pb.select = sel
-            pb.bone.select = sel
-        arm.data.bones.active = arm.data.bones[names[0]]
-        # Ensure bone's collection (and its parent folder) is visible
-        for bc in _all_bcolls(arm):
-            if names[0] in bc.bones and not bc.is_visible:
-                bc.is_visible = True
-                if getattr(bc, "parent", None) is not None:
-                    bc.parent.is_visible = True
+            _set_pbone_selected(pb, pb.name in name_set)
+        if names[0] in arm.data.bones:
+            arm.data.bones.active = arm.data.bones[names[0]]
+        if len(names) > 1:
+            try:
+                context.scene.tool_settings.transform_pivot_point = "INDIVIDUAL_ORIGINS"
+            except Exception:
+                pass
+        arm.update_tag()
+        if len(names) == 1:
+            self.report({"INFO"}, f"Selected '{names[0]}' on '{arm.name}'.")
+        else:
+            self.report({"INFO"}, f"Selected {len(names)} controls on '{arm.name}' (Individual Origins ON).")
         return {"FINISHED"}
 
 
@@ -483,12 +609,13 @@ class HFW_OT_NativeSerpentPose(bpy.types.Operator):
     bl_idname = "hfw_rig.serpent_pose"
     bl_label = "Serpent Pose"
     bl_options = {"REGISTER", "UNDO"}
-    style: bpy.props.StringProperty(default="wave")
+    style: bpy.props.StringProperty(default="wave", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
+        _exit_edit_armature_if_needed(arm, context)
         _pose_serpent(arm, style=self.style)
         return {"FINISHED"}
 
@@ -497,12 +624,13 @@ class HFW_OT_NativeWingPose(bpy.types.Operator):
     bl_idname = "hfw_rig.wing_pose"
     bl_label = "Apply Wing Preset"
     bl_options = {"REGISTER", "UNDO"}
-    preset: bpy.props.StringProperty(default="SPREAD")
+    preset: bpy.props.StringProperty(default="SPREAD", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
+        _exit_edit_armature_if_needed(arm, context)
         if self.preset == "SYNC_LR":
             for stem in ("hfw_wing_fold", "hfw_wing_fan", "hfw_wing_camber"):
                 kl, kr = f"{stem}_L", f"{stem}_R"
@@ -537,12 +665,13 @@ class HFW_OT_NativeMirrorPose(bpy.types.Operator):
     bl_idname = "hfw_rig.mirror_pose"
     bl_label = "Mirror Pose"
     bl_options = {"REGISTER", "UNDO"}
-    source_side: bpy.props.StringProperty(default="L")
+    source_side: bpy.props.StringProperty(default="L", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
         if arm is None:
             return {"CANCELLED"}
+        _exit_edit_armature_if_needed(arm, context)
         _mirror_pose(arm, source_side=self.source_side)
         return {"FINISHED"}
 
@@ -551,7 +680,7 @@ class HFW_OT_NativeStopSpin(bpy.types.Operator):
     bl_idname = "hfw_rig.stop_spin"
     bl_label = "Stop Spin"
     bl_options = {"REGISTER", "UNDO"}
-    prop_key: bpy.props.StringProperty(default="ALL")
+    prop_key: bpy.props.StringProperty(default="ALL", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
@@ -571,7 +700,7 @@ class HFW_OT_NativeStopSpin(bpy.types.Operator):
 class HFW_OT_NativeToggleLayer(bpy.types.Operator):
     bl_idname = "hfw_rig.toggle_layer"
     bl_label = "Toggle Layer"
-    coll_name: bpy.props.StringProperty(default="")
+    coll_name: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
@@ -588,8 +717,11 @@ class HFW_OT_NativeToggleLayer(bpy.types.Operator):
         bc = all_c.get(self.coll_name)
         if bc is not None:
             bc.is_visible = not bc.is_visible
-            if bc.is_visible and getattr(bc, "parent", None) is not None:
-                bc.parent.is_visible = True
+            if bc.is_visible:
+                p = getattr(bc, "parent", None)
+                while p is not None:
+                    p.is_visible = True
+                    p = getattr(p, "parent", None)
         return {"FINISHED"}
 
 
@@ -597,7 +729,7 @@ class HFW_OT_NativeShaderPreset(bpy.types.Operator):
     bl_idname = "hfw_rig.shader_preset"
     bl_label = "Apply Machine Eye or Muscle Preset"
     bl_options = {"REGISTER", "UNDO"}
-    preset: bpy.props.StringProperty(default="EYE_PATROL")
+    preset: bpy.props.StringProperty(default="EYE_PATROL", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _active_hfw_armature(context)
@@ -707,6 +839,7 @@ class HFW_PT_RigUI_IKFK(bpy.types.Panel):
                 sr = layout.row(align=True)
                 os_sl = sr.operator("hfw_rig.select_bones", text="Slide", icon="ARROW_LEFTRIGHT")
                 os_sl.group = "slide"
+                os_sl.bone_names_csv = ""
                 ow = sr.operator("hfw_rig.serpent_pose", text="S-Wave", icon="MOD_WAVE")
                 ow.style = "wave"
                 oc = sr.operator("hfw_rig.serpent_pose", text="Coil", icon="FORCE_VORTEX")
@@ -757,6 +890,7 @@ class HFW_PT_RigUI_Wings(bpy.types.Panel):
         if masters:
             osel = tr.operator("hfw_rig.select_bones", text="Wing Masters", icon="RESTRICT_SELECT_OFF")
             osel.bone_names_csv = ",".join(masters)
+            osel.group = ""
         osync = tr.operator("hfw_rig.wing_pose", text="Sync L=R", icon="MOD_MIRROR")
         osync.preset = "SYNC_LR"
         fcoll_nm = slots.get("wings_feathers")
@@ -774,6 +908,7 @@ class HFW_PT_RigUI_Wings(bpy.types.Panel):
             if mc in arm.pose.bones:
                 om = h.operator("hfw_rig.select_bones", text="Ctrl", icon="BONE_DATA")
                 om.bone_names_csv = mc
+                om.group = ""
             if w.get("fold_prop") in arm:
                 box.prop(arm, f'["{w["fold_prop"]}"]', text="Wing Fold", slider=True)
             if w.get("fan_prop") in arm:
@@ -816,12 +951,14 @@ class HFW_PT_RigUI_Spinners(bpy.types.Panel):
             if "CTRL_Saw_Spin" in arm.pose.bones:
                 om = sh.operator("hfw_rig.select_bones", text="All Dial", icon="RESTRICT_SELECT_OFF")
                 om.bone_names_csv = "CTRL_Saw_Spin"
+                om.group = ""
             if "hfw_saw_speed" in arm:
                 sbox.prop(arm, '["hfw_saw_speed"]', text="All Saws Speed", slider=True)
             for cg in saws:
                 r = sbox.row(align=True)
                 op_d = r.operator("hfw_rig.select_bones", text=cg.get("label", cg["name"]), icon="DRIVER_ROTATIONAL_DIFFERENCE")
                 op_d.bone_names_csv = cg["dial_ctrl"]
+                op_d.group = ""
                 sp = cg["speed_prop"]
                 if sp in arm:
                     r.prop(arm, f'["{sp}"]', text="Spd", slider=True)
@@ -837,6 +974,7 @@ class HFW_PT_RigUI_Spinners(bpy.types.Panel):
             if len(grps) > 1 and m_ctrl and m_ctrl in arm.pose.bones:
                 om = dh.operator("hfw_rig.select_bones", text="All Dial", icon="RESTRICT_SELECT_OFF")
                 om.bone_names_csv = m_ctrl
+                om.group = ""
             if len(grps) > 1 and "hfw_drill_speed" in arm:
                 dbox.prop(arm, '["hfw_drill_speed"]', text="All Drills Speed", slider=True)
             for sg in grps:
@@ -844,6 +982,7 @@ class HFW_PT_RigUI_Spinners(bpy.types.Panel):
                 lbl = f"{sg['label']} ({sg['count']})"
                 op_d = r.operator("hfw_rig.select_bones", text=lbl, icon="DRIVER_ROTATIONAL_DIFFERENCE")
                 op_d.bone_names_csv = sg["dial_ctrl"]
+                op_d.group = ""
                 sp = sg["speed_prop"]
                 if sp in arm:
                     r.prop(arm, f'["{sp}"]', text="Spd", slider=True)
@@ -908,16 +1047,18 @@ class HFW_PT_RigUI_Tools(bpy.types.Panel):
 
         qr = layout.grid_flow(columns=3, align=True)
         for lbl, grp, cond in (
-            ("Chest", "chest", bool(meta.get("chest_ctrl")) or "CTRL_Chest" in arm.pose.bones),
+            ("Chest", "chest", bool(meta.get("chest_ctrl")) or "CTRL_Chest" in arm.pose.bones or "CTRL_FK_Chest" in arm.pose.bones),
             ("Head", "head", "CTRL_Head" in arm.pose.bones or "CTRL_IK_Head" in arm.pose.bones),
+            ("Spine", "spine", bool(meta.get("spine_ctrls"))),
             ("Spline", "spline", bool(meta.get("spline_ik"))),
             ("Curls", "curls", bool(meta.get("curl_ctrls"))),
             ("Tail", "tail", bool(meta.get("tail_ctrls"))),
-            ("Wings", "wings", bool(meta.get("wing_ctrls"))),
+            ("Wings", "wings", bool(meta.get("wing_ctrls")) or bool(meta.get("wing_ik_ctrls"))),
         ):
             if cond:
                 op = qr.operator("hfw_rig.select_bones", text=lbl)
                 op.group = grp
+                op.bone_names_csv = ""
         if "hfw_rig_lock_secondary" in arm:
             layout.prop(arm, '["hfw_rig_lock_secondary"]', text="Lock Uncontrolled Bones", slider=True)
         if arm.animation_data is not None:
@@ -1048,17 +1189,33 @@ _NATIVE_CLASSES = (
 )
 
 
+def _registered_rna_type(cls):
+    """Look up the existing registered bpy.types class for an Operator or Panel cleanly."""
+    bl_id = getattr(cls, "bl_idname", "")
+    if issubclass(cls, bpy.types.Operator) and "." in bl_id:
+        prefix, suffix = bl_id.split(".", 1)
+        rna_name = f"{prefix.upper()}_OT_{suffix}"
+        prev = getattr(bpy.types, rna_name, None)
+        if prev is not None:
+            return prev
+    if bl_id:
+        prev = getattr(bpy.types, bl_id, None)
+        if prev is not None:
+            return prev
+    return getattr(bpy.types, cls.__name__, None)
+
+
 def register():
     # Blender 5.3 / Python 3.14 PEP 649 calls `typing.get_type_hints(cls)` on Operator annotations,
-    # which looks up `sys.modules[cls.__module__]`. Ensure this module is always registered in `sys.modules`!
+    # which looks up `sys.modules[cls.__module__]`. Always refresh this module entry in `sys.modules`!
     mod_name = __name__
     mod = sys.modules.get(mod_name)
     if mod is None or not hasattr(mod, "bpy"):
         mod = types.ModuleType(mod_name)
-        mod.__dict__.update(globals())
         sys.modules[mod_name] = mod
+    mod.__dict__.update(globals())
     for cls in _NATIVE_CLASSES:
-        prev = getattr(bpy.types, cls.__name__, None)
+        prev = _registered_rna_type(cls)
         if prev is not None:
             try:
                 bpy.utils.unregister_class(prev)
@@ -1069,7 +1226,7 @@ def register():
 
 def unregister():
     for cls in reversed(_NATIVE_CLASSES):
-        prev = getattr(bpy.types, cls.__name__, None)
+        prev = _registered_rna_type(cls)
         if prev is not None:
             try:
                 bpy.utils.unregister_class(prev)

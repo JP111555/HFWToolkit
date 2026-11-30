@@ -142,6 +142,7 @@ def is_titan_layered_material(mat: MaterialInfo) -> bool:
         and HASH_TITAN_MACRO_MISC in hashes
         and (
             HASH_TITAN_CLEAN_CLR_ARR in hashes
+            or HASH_TITAN_DMG_CLR_ARR in hashes
             or any(tb.resource_id == "132:2" for tb in pt.texture_bindings)
         )
     ):
@@ -162,8 +163,8 @@ def _parse_dxil_float(tok: str) -> float:
         return 0.0
 
 
-def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any]) -> dict[str, Any]:
-    """Decode & cache Horus's shared Paint (`132:5`), Reflectance (`64:2`), Rust (`64:3`), and Moss (`1:0`) LUTs."""
+def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any], tbs: list[Any] | tuple[Any, ...] = ()) -> dict[str, Any]:
+    """Decode & cache Horus's shared Paint, Reflectance, Rust, and Moss LUTs via binding hashes (patch-invariant!)."""
     if "paint_lut" in lut_cache:
         return lut_cache
 
@@ -172,8 +173,18 @@ def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any]) -> dict[str, Any]
     rust_lut_srgb = list(_FALLBACK_RUST_LUT_SRGB)
     moss_lut_srgb = list(_FALLBACK_MOSS_LUT_SRGB)
 
+    rid_by_hash = {
+        tb.binding_name_hash: tb.resource_id
+        for tb in tbs
+        if getattr(tb, "resource_id", None)
+    }
+    paint_rid = rid_by_hash.get(HASH_TITAN_PAINT_LUT) or "132:5"
+    rfl_rid = rid_by_hash.get(HASH_TITAN_RFL_LUT) or "64:2"
+    rust_rid = rid_by_hash.get(HASH_TITAN_RUST_LUT) or "64:3"
+    moss_rid = rid_by_hash.get(HASH_TITAN_MOSS_LUT) or "1:0"
+
     try:
-        dec = decode_texture(game, game.read_object(ObjectId.parse("132:5")))
+        dec = decode_texture(game, game.read_object(ObjectId.parse(paint_rid)))
         if dec is not None and dec.rgba.shape[1] >= 32:
             arr = dec.rgba[0, :32, :3].astype(np.float32) / 255.0
             paint_lut = [[round(float(c), 4) for c in arr[i]] for i in range(32)]
@@ -181,7 +192,7 @@ def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any]) -> dict[str, Any]
         pass
 
     try:
-        dec = decode_texture(game, game.read_object(ObjectId.parse("64:2")))
+        dec = decode_texture(game, game.read_object(ObjectId.parse(rfl_rid)))
         if dec is not None and dec.rgba.shape[1] >= 16:
             arr = dec.rgba[0, :16, :3].astype(np.float32) / 255.0
             rfl_lut = [[round(float(c), 4) for c in arr[i]] for i in range(16)]
@@ -189,7 +200,7 @@ def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any]) -> dict[str, Any]
         pass
 
     try:
-        dec = decode_texture(game, game.read_object(ObjectId.parse("64:3")))
+        dec = decode_texture(game, game.read_object(ObjectId.parse(rust_rid)))
         if dec is not None and dec.rgba.size > 0:
             arr = dec.rgba.astype(np.float32) / 255.0
             # Sample mid-row representative warm corroded iron-oxide rust
@@ -201,7 +212,7 @@ def _load_titan_luts(game: HFWGame, lut_cache: dict[str, Any]) -> dict[str, Any]
         pass
 
     try:
-        dec = decode_texture(game, game.read_object(ObjectId.parse("1:0")))
+        dec = decode_texture(game, game.read_object(ObjectId.parse(moss_rid)))
         if dec is not None and dec.rgba.size > 0:
             arr = dec.rgba.astype(np.float32) / 255.0
             mid = arr[0, arr.shape[1] // 2, :3]
@@ -220,10 +231,19 @@ def _parse_titan_ps_dxil(dis: str, tbs: list[Any]) -> dict[str, list[Any]] | Non
     """Parse exact 8-corner `(slice_idx, color_lut_idx, tile_scale, rust_mult, rfl_lut_idx)` from a Horus PixelProgram."""
     lines = dis.splitlines()
 
-    # Map TB indices dynamically by binding_name_hash so even shifted TB layouts resolve cleanly
-    tb_clean_clr = next((tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_CLEAN_CLR_ARR or tb.resource_id == "132:2"), 17)
-    tb_paint_lut = next((tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_PAINT_LUT or tb.resource_id == "132:5"), 16)
-    tb_rfl_lut = next((tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_RFL_LUT or tb.resource_id == "64:2"), 7)
+    # Map TB indices dynamically by binding_name_hash FIRST (patch-invariant across all HFW builds!)
+    tb_clean_clr = next(
+        (tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_CLEAN_CLR_ARR),
+        next((tb.index for tb in tbs if tb.resource_id == "132:2"), 17),
+    )
+    tb_paint_lut = next(
+        (tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_PAINT_LUT),
+        next((tb.index for tb in tbs if tb.resource_id == "132:5"), 16),
+    )
+    tb_rfl_lut = next(
+        (tb.index for tb in tbs if tb.binding_name_hash == HASH_TITAN_RFL_LUT),
+        next((tb.index for tb in tbs if tb.resource_id == "64:2"), 7),
+    )
 
     # 1. Track %8 StaticPerBatch_Constant -> TB index -> texture sample coordinates
     cb_reg: dict[str, int] = {}
@@ -425,7 +445,7 @@ def extract_titan_hull_spec(
         return None
 
     lcache = lut_cache if lut_cache is not None else {}
-    luts = _load_titan_luts(game, lcache)
+    luts = _load_titan_luts(game, lcache, tbs=pt.texture_bindings)
     paint_lut = luts["paint_lut"]
     rfl_lut = luts["rfl_lut"]
 

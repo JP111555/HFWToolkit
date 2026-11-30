@@ -334,3 +334,312 @@ def test_live_dreadwing_wings_and_horus_titan(tmp_path):
         game.close()
 
 
+def test_rig_ui_embedded_blender5_compatibility(tmp_path: Path):
+    """Ensure embedded Rig UI, control rig, and add-on are 100% Blender 5.0/5.3+ compatible (no removed Bone.select)."""
+    import re
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    rig_ui_path = root / "hfw_toolkit" / "blender" / "rig_ui_embedded.py"
+    ctrl_rig_path = root / "hfw_toolkit" / "blender" / "control_rig.py"
+    addon_path = root / "hfw_toolkit" / "blender" / "addon" / "__init__.py"
+
+    rig_ui_src = rig_ui_path.read_text(encoding="utf-8")
+    ctrl_rig_src = ctrl_rig_path.read_text(encoding="utf-8")
+    addon_src = addon_path.read_text(encoding="utf-8")
+
+    # 1. Valid Python AST for all Blender modules
+    for p, src in ((rig_ui_path, rig_ui_src), (ctrl_rig_path, ctrl_rig_src), (addon_path, addon_src)):
+        ast.parse(src, filename=str(p))
+
+    # 2. No direct unguarded `pb.bone.select = ...` anywhere in embedded UI or control_rig
+    assert "pb.bone.select" not in rig_ui_src
+    assert "pb.bone.select" not in ctrl_rig_src
+    assert 'hasattr(bone, "select")' in rig_ui_src
+    assert 'hasattr(b, "select")' in ctrl_rig_src
+
+    # 3. Operator properties use SKIP_SAVE so Jaw Saw clicks never leak `bone_names_csv` into Chest/Head/Spine/Tail/Curls
+    assert 'bone_names_csv: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})' in rig_ui_src
+    assert 'group: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})' in rig_ui_src
+    assert 'op_d.group = ""' in rig_ui_src
+    assert 'op.bone_names_csv = ""' in rig_ui_src
+    assert '("Spine", "spine",' in rig_ui_src
+    assert "class HFW_OT_RefreshEmbeddedRigUI" in addon_src
+
+    # 4. Live Blender headless check (runs whenever Blender 4.2+/5.x is installed locally)
+    blender_exe = None
+    for cand in sorted(Path(r"C:\Program Files\Blender Foundation").glob("Blender */blender.exe"), reverse=True):
+        if cand.is_file():
+            blender_exe = cand
+            break
+    if blender_exe is None:
+        return
+
+    probe = tmp_path / "probe_rig_ui_b5.py"
+    probe.write_text(
+        f"""
+import json, pathlib, sys, bpy
+
+src = pathlib.Path(r"{rig_ui_path}").read_text(encoding="utf-8")
+ns = {{"__name__": "hfw_rig_ui"}}
+exec(compile(src, "hfw_rig_ui.py", "exec"), ns)
+ns["register"]()
+# Re-registering must be idempotent and clean
+ns["register"]()
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+arm_data = bpy.data.armatures.new("TestArm")
+arm = bpy.data.objects.new("TestArm", arm_data)
+bpy.context.scene.collection.objects.link(arm)
+bpy.context.view_layer.objects.active = arm
+arm.select_set(True)
+
+bpy.ops.object.mode_set(mode="EDIT")
+ctrl_names = [
+    "CTRL_Chest", "CTRL_FK_Chest", "CTRL_Head", "CTRL_IK_Head",
+    "CTRL_FK_Spine_00", "CTRL_FK_Spine_01",
+    "CTRL_Tail_00", "CTRL_Tail_01",
+    "CTRL_Curl_Finger_L", "CTRL_Curl_Finger_R",
+    "CTRL_Spline_Tail_00", "CTRL_Spline_Tail_01", "CTRL_Spline_Tail_Slide",
+    "CTRL_Saw_Spin", "CTRL_Saw_saw_L", "CTRL_Saw_saw_R",
+]
+for i, nm in enumerate(ctrl_names):
+    eb = arm_data.edit_bones.new(nm)
+    eb.head = (0.0, float(i) * 0.2, 0.0)
+    eb.tail = (0.0, float(i) * 0.2, 0.3)
+bpy.ops.object.mode_set(mode="OBJECT")
+
+# Put Saw & Tail in nested hidden BoneCollections to verify ancestor unhiding!
+root_c = arm_data.collections.new("Control Rig")
+saw_c = arm_data.collections.new("Chainsaws", parent=root_c)
+tail_c = arm_data.collections.new("Tail FK", parent=root_c)
+for nm in ("CTRL_Saw_Spin", "CTRL_Saw_saw_L", "CTRL_Saw_saw_R"):
+    saw_c.assign(arm_data.bones[nm])
+for nm in ("CTRL_Tail_00", "CTRL_Tail_01"):
+    tail_c.assign(arm_data.bones[nm])
+root_c.is_visible = False
+saw_c.is_visible = False
+tail_c.is_visible = False
+
+arm["hfw_has_control_rig"] = 1
+arm["hfw_rig_master"] = 1.0
+arm["hfw_ik_fk_torso"] = 1.0
+arm["hfw_ik_fk_head"] = 0.0
+arm["hfw_ctrl_rig_meta"] = json.dumps({{
+    "chest_ctrl": "CTRL_Chest",
+    "torso_ik": {{"chest_ctrl": "CTRL_Chest"}},
+    "head_ik": {{"head_ctrl": "CTRL_IK_Head"}},
+    "spine_ctrls": ["CTRL_FK_Spine_00", "CTRL_FK_Spine_01", "CTRL_FK_Chest"],
+    "tail_ctrls": ["CTRL_Tail_00", "CTRL_Tail_01"],
+    "curl_ctrls": ["CTRL_Curl_Finger_L", "CTRL_Curl_Finger_R"],
+    "spline_ik": [{{"name": "Tail", "kind": "tail", "slide_ctrl": "CTRL_Spline_Tail_Slide", "knots": [{{"ctrl": "CTRL_Spline_Tail_00"}}, {{"ctrl": "CTRL_Spline_Tail_01"}}]}}],
+    "chainsaw_groups": [
+        {{"name": "saw_L", "label": "Left Jaw Saw", "dial_ctrl": "CTRL_Saw_saw_L", "speed_prop": "hfw_saw_saw_l_speed"}},
+        {{"name": "saw_R", "label": "Right Jaw Saw", "dial_ctrl": "CTRL_Saw_saw_R", "speed_prop": "hfw_saw_saw_r_speed"}},
+    ],
+}})
+
+def _sel():
+    return {{pb.name for pb in arm.pose.bones if getattr(pb, "select", False) or getattr(pb.bone, "select", False)}}
+
+# Click Left Jaw Saw -> Right Jaw Saw -> Head -> Chest (IK & FK) -> Spine -> Tail -> Curls -> Spline -> Slide
+assert bpy.ops.hfw_rig.select_bones(bone_names_csv="CTRL_Saw_saw_L", group="") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Saw_saw_L"}} and root_c.is_visible and saw_c.is_visible
+
+assert bpy.ops.hfw_rig.select_bones(bone_names_csv="CTRL_Saw_saw_R", group="") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Saw_saw_R"}}
+
+# Omit bone_names_csv to prove SKIP_SAVE prevents cross-button leakage!
+assert bpy.ops.hfw_rig.select_bones(group="head") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Head"}}
+
+assert bpy.ops.hfw_rig.select_bones(group="chest") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Chest"}}
+
+arm["hfw_ik_fk_torso"] = 0.0
+assert bpy.ops.hfw_rig.select_bones(group="chest") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_FK_Chest"}}
+
+assert bpy.ops.hfw_rig.select_bones(group="spine") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_FK_Spine_00", "CTRL_FK_Spine_01", "CTRL_FK_Chest"}}
+
+assert bpy.ops.hfw_rig.select_bones(group="tail") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Tail_00", "CTRL_Tail_01"}} and tail_c.is_visible
+
+assert bpy.ops.hfw_rig.select_bones(group="curls") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Curl_Finger_L", "CTRL_Curl_Finger_R"}}
+
+assert bpy.ops.hfw_rig.select_bones(group="spline") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Spline_Tail_00", "CTRL_Spline_Tail_01"}}
+
+assert bpy.ops.hfw_rig.select_bones(group="slide") == {{"FINISHED"}}
+assert _sel() == {{"CTRL_Spline_Tail_Slide"}}
+print("BLENDER_RIG_UI_PROBE_OK")
+""",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [str(blender_exe), "--background", "--factory-startup", "--python", str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"Blender probe failed:\n{res.stdout}\n{res.stderr}"
+    assert "BLENDER_RIG_UI_PROBE_OK" in res.stdout, f"Probe did not finish cleanly:\n{res.stdout}\n{res.stderr}"
+    assert "AttributeError" not in (res.stdout + res.stderr)
+
+
+def test_horus_dynamic_discovery_and_shifted_patch_self_heal(tmp_path: Path):
+    """Horus must discover all 3 variants dynamically and auto-heal stale v1.0.37 IDs (`14110:7066`) on newer patches."""
+    from dataclasses import dataclass
+    from hfw_toolkit.decima import AssetCatalog, ObjectId
+    from hfw_toolkit.extract.machine_assembler import (
+        discover_horus_variants_dynamic,
+        discover_machine_variants,
+        resolve_machine_entity_id,
+    )
+
+    @dataclass
+    class _GM:
+        group_id: int
+        num_objects: int
+        type_start: int
+        type_count: int
+
+    class _ShiftedGraph:
+        def __init__(self):
+            self.type_names_by_hash = [
+                "Skeleton",
+                "SkinnedModelResource",
+                "EntityResource",
+                "DestructibilityResource",
+                "ControlledEntityResource",
+                "TextureSet",
+            ]
+            self.type_table_indices: list[int] = []
+            self.groups: dict[int, _GM] = {}
+            self.group_list: list[_GM] = []
+            self.supergroups: dict[int, list[int]] = {}
+            self._subgroups: dict[int, tuple[int, ...]] = {}
+            self.root_uuids_flat = ["u1", "u2"]
+            self.spans = [1, 2, 3]
+
+        def add_group(self, gid: int, types: list[int], subgroups: list[int] = ()):
+            ts = len(self.type_table_indices)
+            self.type_table_indices.extend(types)
+            gm = _GM(gid, len(types), ts, len(types))
+            self.groups[gid] = gm
+            self.group_list.append(gm)
+            self._subgroups[gid] = tuple(subgroups)
+            for sg in subgroups:
+                self.supergroups.setdefault(sg, []).append(gid)
+
+        def group(self, gid: int):
+            return self.groups[gid]
+
+        def group_subgroups(self, gid: int):
+            return self._subgroups.get(gid, ())
+
+        def group_types(self, gid: int):
+            gm = self.groups[gid]
+            return [self.type_names_by_hash[self.type_table_indices[gm.type_start + i]] for i in range(gm.type_count)]
+
+    class _Ref:
+        def __init__(self, gid: int, idx: int):
+            self.target_id = ObjectId(gid, idx)
+
+    class _ShiftedGame:
+        def __init__(self):
+            self.graph = _ShiftedGraph()
+            self._objs: dict[int, list[dict]] = {}
+            # Group 14110 on a newer HFW patch has only 5 unrelated objects -> index 7066 would raise IndexError!
+            self.graph.add_group(14110, [5, 5, 5, 5, 5])
+            self._objs[14110] = [{"_type": "TextureSet", "_id": ObjectId(14110, i)} for i in range(5)]
+
+            self.graph.add_group(56719, [0])
+            self._objs[56719] = [{
+                "_type": "Skeleton",
+                "_id": ObjectId(56719, 0),
+                "Joints": [{"Name": "C_gyro_sjnt_0"}, {"Name": "C_pelvisLeftSideSkirtA_sjnt_0"}]
+                + [{"Name": f"j_{i}"} for i in range(898)],
+            }]
+            self.graph.add_group(51624, [5] * 4 + [1], subgroups=[56719])
+            self._objs[51624] = [{"_type": "TextureSet", "_id": ObjectId(51624, i)} for i in range(4)] + [{
+                "_type": "SkinnedModelResource",
+                "_id": ObjectId(51624, 4),
+                "Skeleton": _Ref(56719, 0),
+                "ModelPartResources": [object()] * 1864,
+            }]
+            self.graph.add_group(54110, [5, 3, 2], subgroups=[51624, 56719, 55854])
+            self._objs[54110] = [
+                {"_type": "TextureSet", "_id": ObjectId(54110, 0)},
+                {"_type": "DestructibilityResource", "_id": ObjectId(54110, 1), "ConvertedParts": [object()]},
+                {"_type": "EntityResource", "_id": ObjectId(54110, 2), "EntityComponentResources": [_Ref(51624, 4), _Ref(54110, 1)]},
+            ]
+            self.graph.add_group(78784, [1, 2], subgroups=[56719])
+            self._objs[78784] = [
+                {"_type": "SkinnedModelResource", "_id": ObjectId(78784, 0), "Skeleton": _Ref(56719, 0), "ModelPartResources": [object()] * 1812},
+                {"_type": "EntityResource", "_id": ObjectId(78784, 1), "EntityComponentResources": [_Ref(78784, 0)]},
+            ]
+            self.graph.add_group(55854, [0])
+            self._objs[55854] = [{
+                "_type": "Skeleton",
+                "_id": ObjectId(55854, 0),
+                "Joints": [{"Name": "C_aTentacle_sjnt_0"}, {"Name": "C_bTentacle_sjnt_0"}]
+                + [{"Name": f"dj_{i}"} for i in range(252)],
+            }]
+            self.graph.add_group(63470, [1, 3, 2], subgroups=[55854])
+            self._objs[63470] = [
+                {"_type": "SkinnedModelResource", "_id": ObjectId(63470, 0), "Skeleton": _Ref(55854, 0), "ModelPartResources": [object()] * 258},
+                {"_type": "DestructibilityResource", "_id": ObjectId(63470, 1), "ConvertedParts": [object(), object()]},
+                {"_type": "EntityResource", "_id": ObjectId(63470, 2), "EntityComponentResources": [_Ref(63470, 0), _Ref(63470, 1)]},
+            ]
+
+        def read_group_local(self, gid: int, cache: bool = True):
+            return self._objs[gid]
+
+        def read_group(self, gid: int, read_subgroups: bool = True):
+            return self._objs[gid]
+
+        def read_object(self, oid: ObjectId, read_subgroups: bool = True):
+            objs = self._objs[oid.group_id]
+            if oid.object_index < 0 or oid.object_index >= len(objs):
+                raise IndexError(f"Object {oid} out of range (group {oid.group_id} has {len(objs)} objects)")
+            return objs[oid.object_index]
+
+        def resolve_ref(self, ref):
+            tid = getattr(ref, "target_id", None)
+            return self.read_object(tid) if tid is not None else None
+
+    fake_game = _ShiftedGame()
+    dyn = discover_horus_variants_dynamic(fake_game)
+    assert [v.entity_id for v in dyn] == ["54110:2", "78784:1", "63470:2"]
+
+    cat = AssetCatalog(tmp_path / "stale_horus.db")
+    try:
+        with cat.conn:
+            cat.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
+            cat.conn.execute(
+                "INSERT INTO entities VALUES (14110, 7066, 'EntityResource', 'machine', 'titan', 'Horus', 1, 1, 1864, '[]')"
+            )
+            cat.conn.execute(
+                "INSERT INTO entity_variants VALUES (14110, 7066, 0, 'Stale', '14110:1000', '1624:64', 1864)"
+            )
+
+        # Even if a client sends the legacy v1.0.37 ID `14110:7066`, it heals the catalog and resolves `54110:2`!
+        oid, code, disp = resolve_machine_entity_id(fake_game, cat, "14110:7066")
+        assert str(oid) == "54110:2" and code == "titan" and disp == "Horus"
+        rows = cat.list_machines("horus")
+        assert len(rows) == 1 and rows[0]["group_id"] == 54110 and rows[0]["object_index"] == 2
+        ce, smr, variants = discover_machine_variants(fake_game, ObjectId.parse("14110:7066"))
+        assert ce["_id"] == ObjectId(54110, 2) and smr is not None and len(variants) == 3
+
+        # Out-of-range non-Horus ID raises a clear LookupError advising Rebuild Index
+        with pytest.raises(LookupError, match="Rebuild Index"):
+            resolve_machine_entity_id(fake_game, cat, "999999:999")
+    finally:
+        cat.close()
+
+
+
+

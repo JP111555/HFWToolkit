@@ -223,6 +223,7 @@ def _cmd_index(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
     cat = AssetCatalog(cfg.index_db_path)
     try:
         if cat.is_built() and not args.rebuild:
+            cat.sync_horus_catalog(game)
             print(f"Index already built at {cfg.index_db_path}: {cat.stats()} (pass --rebuild to refresh)")
             return 0
         stats = cat.build(game, progress_cb=print)

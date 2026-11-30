@@ -316,6 +316,10 @@ class HFWGame:
 
     def read_object(self, oid: ObjectId, read_subgroups: bool = True) -> dict[str, Any]:
         objs = self.read_group(oid.group_id, read_subgroups=read_subgroups)
+        if oid.object_index < 0 or oid.object_index >= len(objs):
+            raise IndexError(
+                f"Object {oid} out of range (group {oid.group_id} has {len(objs)} objects)"
+            )
         return objs[oid.object_index]
 
     def resolve_ref(self, ref: Any) -> dict[str, Any] | None:

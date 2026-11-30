@@ -403,47 +403,115 @@ class AssetCatalog:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
         self._migrate_machine_catalog_v12()
-        self._migrate_horus_v13()
 
-    def _migrate_horus_v13(self) -> None:
-        """Idempotent fast migration registering Burning Shores FAS-BOR7 Horus (`14110:7066`) when DLC assets exist."""
+    @staticmethod
+    def _graph_signature(game: HFWGame) -> str:
+        g = game.graph
+        return f"{len(g.group_list)}:{len(g.root_uuids_flat)}:{len(g.spans)}"
+
+    def sync_horus_catalog(self, game: HFWGame) -> bool:
+        """Ensure Burning Shores Horus (Titan) is registered with this exact game patch's live ObjectIds.
+
+        Replaces any stale hardcoded v1.0.37 IDs (`14110:7066`) automatically on first startup or after
+        a Steam/Epic game patch — instant (<0.5ms) no-op once already synced for this streaming graph!
+        """
+        if not self.is_built():
+            return False
         try:
-            row = self.conn.execute("SELECT value FROM meta WHERE key = 'horus_v13'").fetchone()
-            if row is not None and row["value"] == "1":
-                return
-            # Only inject Horus if Burning Shores Titan TextureSets exist in this indexed game install
-            ts_rows = self.conn.execute(
-                "SELECT group_id, object_index, name FROM texture_sets WHERE lower(codename) = 'titan' LIMIT 50"
+            sig = self._graph_signature(game)
+            meta_row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = 'horus_dynamic_sig'"
+            ).fetchone()
+            existing_rows = self.conn.execute(
+                "SELECT group_id, object_index FROM entities WHERE lower(codename) = 'titan' OR lower(display_name) = 'horus'"
             ).fetchall()
-            if not ts_rows:
-                return
-            sample_hints = [r["name"] for r in ts_rows[:5]]
+
+            # Fast path: already synced for this exact streaming_graph AND stored entity ID is valid in-bounds
+            if meta_row is not None and meta_row["value"] == sig:
+                all_valid = True
+                for er in existing_rows:
+                    gid, oidx = int(er["group_id"]), int(er["object_index"])
+                    gm = game.graph.groups.get(gid)
+                    if gm is None or oidx < 0 or oidx >= gm.type_count:
+                        all_valid = False
+                        break
+                    tname = game.graph.type_names_by_hash[game.graph.type_table_indices[gm.type_start + oidx]]
+                    if tname != "EntityResource":
+                        all_valid = False
+                        break
+                if all_valid:
+                    return bool(existing_rows)
+
+            from hfw_toolkit.decima.reader import ObjectId
+            from hfw_toolkit.extract.machine_assembler import discover_horus_variants_dynamic
+
+            variants = discover_horus_variants_dynamic(game)
             with self.conn:
+                # Purge any stale / wrong-patch Horus rows first
+                for er in existing_rows:
+                    ogid, oidx = int(er["group_id"]), int(er["object_index"])
+                    self.conn.execute(
+                        "DELETE FROM entity_variants WHERE entity_group_id = ? AND entity_object_index = ?",
+                        (ogid, oidx),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM entity_texture_sets WHERE entity_group_id = ?",
+                        (ogid,),
+                    )
                 self.conn.execute(
-                    """
-                    INSERT OR REPLACE INTO entities
-                    VALUES (14110, 7066, 'EntityResource', 'machine', 'titan', 'Horus', 1, 1, 1864, ?)
-                    """,
-                    (json.dumps(sample_hints),),
+                    "DELETE FROM entities WHERE lower(codename) = 'titan' OR lower(display_name) = 'horus'"
                 )
-                self.conn.executemany(
-                    "INSERT OR IGNORE INTO entity_texture_sets VALUES (14110, ?, ?)",
-                    [(int(r["group_id"]), int(r["object_index"])) for r in ts_rows],
-                )
+
+                if variants:
+                    primary_oid = ObjectId.parse(variants[0].entity_id)
+                    ts_rows = self.conn.execute(
+                        "SELECT group_id, object_index, name FROM texture_sets WHERE lower(codename) = 'titan' LIMIT 50"
+                    ).fetchall()
+                    sample_hints = [r["name"] for r in ts_rows[:5]]
+                    max_parts = max(v.part_count for v in variants)
+                    has_dr = 1 if any(v.destructibility_id for v in variants) else 0
+                    self.conn.execute(
+                        """
+                        INSERT OR REPLACE INTO entities
+                        VALUES (?, ?, 'EntityResource', 'machine', 'titan', 'Horus', 1, ?, ?, ?)
+                        """,
+                        (
+                            primary_oid.group_id,
+                            primary_oid.object_index,
+                            has_dr,
+                            max_parts,
+                            json.dumps(sample_hints),
+                        ),
+                    )
+                    if ts_rows:
+                        self.conn.executemany(
+                            "INSERT OR IGNORE INTO entity_texture_sets VALUES (?, ?, ?)",
+                            [(primary_oid.group_id, int(r["group_id"]), int(r["object_index"])) for r in ts_rows],
+                        )
+                    self.conn.executemany(
+                        "INSERT OR REPLACE INTO entity_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (
+                                primary_oid.group_id,
+                                primary_oid.object_index,
+                                v.variant_index,
+                                v.label,
+                                v.destructibility_id,
+                                v.smr_id,
+                                v.part_count,
+                            )
+                            for v in variants
+                        ],
+                    )
+
                 self.conn.execute(
-                    "DELETE FROM entity_variants WHERE entity_group_id = 14110 AND entity_object_index = 7066"
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('horus_dynamic_sig', ?)",
+                    (sig,),
                 )
-                self.conn.executemany(
-                    "INSERT OR REPLACE INTO entity_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        (14110, 7066, 0, "Horus — Complete Boss (1,229 joints, 1,864 hull parts + 102 turrets & heat sinks)", "14110:1000", "1624:64", 1864),
-                        (14110, 7066, 1, "Horus — Clean Hull / Cinematic (1,229 joints, 1,812 hull parts)", "", "68784:11", 1812),
-                        (14110, 7066, 2, "Horus — Drill Tentacles Boss Phase (254 joints, 258 parts + 18 drills)", "23470:402", "23470:239", 258),
-                    ],
-                )
-                self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('horus_v13', '1')")
+                self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('horus_v13', '2')")
+            return bool(variants)
         except Exception:
-            pass
+            return False
 
     def _migrate_machine_catalog_v12(self) -> None:
         """Idempotent fast migration fixing swapped Skydrifter/Glinthawk names and stale contaminated variants."""
@@ -452,7 +520,7 @@ class AssetCatalog:
             if row is not None and row["value"] == "1":
                 return
             with self.conn:
-                # Fix swapped glider (Glinthawk, 4360:48) vs swooper (Skydrifter, 3155:76) display names
+                # Fix swapped glider (Glinthawk) vs swooper (Skydrifter) display names
                 self.conn.execute(
                     "UPDATE entities SET display_name = 'Glinthawk' WHERE lower(codename) = 'glider' AND display_name = 'Skydrifter'"
                 )
@@ -461,10 +529,10 @@ class AssetCatalog:
                 )
                 # Remove known cross-species contaminated cached variant rows (Stingspawn<-Bilegut, Stormbird<-Dreadwing)
                 self.conn.execute(
-                    "DELETE FROM entity_variants WHERE entity_group_id = 1859 AND (lower(label) LIKE '%bilegut%' OR destructibility_id LIKE '12669:%' OR destructibility_id LIKE '7278:%')"
+                    "DELETE FROM entity_variants WHERE entity_group_id IN (SELECT group_id FROM entities WHERE lower(codename) = 'frogdrone') AND lower(label) LIKE '%bilegut%'"
                 )
                 self.conn.execute(
-                    "DELETE FROM entity_variants WHERE entity_group_id = 2622 AND (lower(label) LIKE '%dreadwing%' OR destructibility_id LIKE '81822:%')"
+                    "DELETE FROM entity_variants WHERE entity_group_id IN (SELECT group_id FROM entities WHERE lower(codename) = 'stormbird') AND lower(label) LIKE '%dreadwing%'"
                 )
                 self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('codename_fix_v12', '1')")
         except Exception:
@@ -623,6 +691,10 @@ class AssetCatalog:
             self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', '3')")
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta VALUES ('built_at', ?)", (str(int(time.time())),)
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('horus_dynamic_sig', ?)",
+                (self._graph_signature(game),),
             )
 
         self.build_audio_index(game, progress_cb=log)
@@ -904,12 +976,15 @@ class AssetCatalog:
                 row_list[3] = "machine_subpart"
                 validated_rows[idx_pos] = tuple(row_list)
 
-        # Inject Burning Shores colossal FAS-BOR7 Horus (`14110:7066`, EntityResource — not ControlledEntityResource!)
-        # whenever Burning Shores archives (`group 14110` + `group 1624`) are present in the live streaming graph.
+        # Dynamically discover Burning Shores colossal FAS-BOR7 Horus (EntityResource — not ControlledEntityResource!)
+        # across ANY HFW PC patch version without hardcoded Group IDs or Object Indices.
         try:
-            gm_h = graph.group(14110)
-            graph.group(1624)
-            if 7066 < gm_h.num_objects and names_by_hash[tt_idx[gm_h.type_start + 7066]] == "EntityResource":
+            from hfw_toolkit.decima.reader import ObjectId
+            from hfw_toolkit.extract.machine_assembler import discover_horus_variants_dynamic
+
+            horus_variants = discover_horus_variants_dynamic(game)
+            if horus_variants:
+                h_oid = ObjectId.parse(horus_variants[0].entity_id)
                 titan_ts_names = [
                     r["name"]
                     for r in self.conn.execute(
@@ -918,22 +993,22 @@ class AssetCatalog:
                 ]
                 validated_rows.append(
                     (
-                        14110,
-                        7066,
+                        h_oid.group_id,
+                        h_oid.object_index,
                         "EntityResource",
                         "machine",
                         "titan",
                         "Horus",
                         1,
-                        1,
-                        1864,
+                        1 if any(v.destructibility_id for v in horus_variants) else 0,
+                        max(v.part_count for v in horus_variants),
                         json.dumps(titan_ts_names),
                     )
                 )
                 for tgid, tlist in ts_by_group.items():
                     for oidx, _tcat, tcode in tlist:
                         if tcode.lower() == "titan":
-                            ets_rows.append((14110, tgid, oidx))
+                            ets_rows.append((h_oid.group_id, tgid, oidx))
         except Exception:
             pass
 

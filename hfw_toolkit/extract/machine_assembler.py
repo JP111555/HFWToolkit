@@ -481,18 +481,317 @@ def _dr_matches_skeleton(
     return True
 
 
-def _discover_horus_variants(
-    game: HFWGame,
-    entity_oid: ObjectId,
-) -> tuple[dict[str, Any], dict[str, Any] | None, list[MachineVariantOption]] | None:
-    """Resolve Burning Shores FAS-BOR7 Horus (Titan) master boss entity and its 3 authentic variants."""
-    if str(entity_oid) not in ("14110:7066", "68784:265", "23470:744"):
-        return None
-    ce = game.read_object(entity_oid, read_subgroups=True)
-    comps = [game.resolve_ref(r) for r in ce.get("EntityComponentResources", ())]
-    direct_smr = next((c for c in comps if c and c["_type"] == "SkinnedModelResource"), None)
+_LEGACY_HORUS_ENTITY_IDS: dict[str, str] = {
+    "14110:7066": "boss",
+    "68784:265": "clean",
+    "23470:744": "drill",
+}
 
-    cr_name, cr_desc, _ = _extract_collectable_robot_info(game, 1624)
+
+def _group_object_type(game: HFWGame, oid: ObjectId) -> str | None:
+    """Return the RTTI type name for `oid` purely from streaming graph metadata, or None if out of bounds."""
+    gm = game.graph.groups.get(oid.group_id)
+    if gm is None or oid.object_index < 0 or oid.object_index >= gm.type_count:
+        return None
+    tidx = game.graph.type_table_indices[gm.type_start + oid.object_index]
+    return game.graph.type_names_by_hash[tidx]
+
+
+def discover_horus_variants_dynamic(game: HFWGame) -> list[MachineVariantOption]:
+    """Dynamically locate Burning Shores FAS-BOR7 Horus (Titan) and all its variants in `game.graph`.
+
+    100% patch-invariant: uses ZERO hardcoded Group IDs or Object Indices, discovering Horus across
+    every HFW PC patch version (v1.0.37 .. v1.5.80+, Steam, Epic, GOG, or modded graphs) via Decima
+    Skeleton joint signatures (`C_gyro_sjnt_0` / `C_pelvisLeftSideSkirtA_sjnt_0` / `C_aTentacle_sjnt_0`)
+    and `SkinnedModelResource` -> `EntityResource` -> `DestructibilityResource` graph topology.
+    """
+    cached = getattr(game, "_horus_variants_cache", None)
+    if cached is not None:
+        return list(cached)
+
+    g = game.graph
+    tt = g.type_table_indices
+    names_by_hash = g.type_names_by_hash
+
+    def _find_type_idx(name: str) -> int | None:
+        for i, nm in enumerate(names_by_hash):
+            if nm == name:
+                return i
+        return None
+
+    sk_tidx = _find_type_idx("Skeleton")
+    smr_tidx = _find_type_idx("SkinnedModelResource")
+    er_tidx = _find_type_idx("EntityResource")
+    dr_tidx = _find_type_idx("DestructibilityResource")
+    if sk_tidx is None or smr_tidx is None or er_tidx is None:
+        setattr(game, "_horus_variants_cache", [])
+        return []
+
+    def _has_type(gm: Any, tidx: int) -> bool:
+        return tidx in tt[gm.type_start : gm.type_start + gm.type_count]
+
+    skel_gids = [gm.group_id for gm in g.group_list if _has_type(gm, sk_tidx)]
+
+    # Step 1: Locate Horus's 1,229-joint Master Titan Skeleton (dedicated small Skeleton group first -> ~180ms!)
+    boss_skel_oid: ObjectId | None = None
+    boss_joint_count = 1229
+
+    def _scan_for_boss_skeleton(gids: list[int]) -> tuple[ObjectId | None, int]:
+        for gid in gids:
+            try:
+                for o in game.read_group_local(gid, cache=False):
+                    if o["_type"] != "Skeleton":
+                        continue
+                    joints = o.get("Joints") or ()
+                    if len(joints) < 800:
+                        continue
+                    jnames = {j.get("Name", "") for j in joints}
+                    if (
+                        "C_gyro_sjnt_0" in jnames
+                        or "C_pelvisLeftSideSkirtA_sjnt_0" in jnames
+                        or any("outertentacle" in jn.lower() for jn in jnames)
+                    ):
+                        return o["_id"], len(joints)
+            except Exception:
+                continue
+        return None, 0
+
+    small_skels = [gid for gid in skel_gids if g.group(gid).num_objects <= 16]
+    boss_skel_oid, boss_joint_count = _scan_for_boss_skeleton(small_skels)
+    if boss_skel_oid is None:
+        med_skels = [gid for gid in skel_gids if 16 < g.group(gid).num_objects <= 4000]
+        boss_skel_oid, boss_joint_count = _scan_for_boss_skeleton(med_skels)
+    if boss_skel_oid is None:
+        large_skels = [gid for gid in skel_gids if g.group(gid).num_objects > 4000]
+        boss_skel_oid, boss_joint_count = _scan_for_boss_skeleton(large_skels)
+
+    if boss_skel_oid is None:
+        setattr(game, "_horus_variants_cache", [])
+        return []
+
+    # Step 2: From Boss Skeleton's supergroups, discover Complete Boss (with DR) & Clean Hull (no DR) variants
+    # Fast-pass skips giant >14k-object world-streaming groups (e.g. 5196 / 72277) unless needed as fallback.
+    boss_super = list(g.supergroups.get(boss_skel_oid.group_id, ()))
+    smr_candidates: list[tuple[ObjectId, int]] = []
+    for max_objs in (14_000, 30_000):
+        for sgid in sorted(boss_super, key=lambda x: g.group(x).num_objects):
+            gm = g.group(sgid)
+            if not _has_type(gm, smr_tidx) or gm.num_objects > max_objs:
+                continue
+            if max_objs > 14_000 and gm.num_objects <= 14_000:
+                continue
+            try:
+                objs = game.read_group_local(sgid, cache=False)
+            except Exception:
+                continue
+            for o in objs:
+                if o["_type"] != "SkinnedModelResource":
+                    continue
+                if getattr(o.get("Skeleton"), "target_id", None) == boss_skel_oid:
+                    mpr_cnt = len(o.get("ModelPartResources") or ())
+                    if mpr_cnt >= 50:
+                        smr_candidates.append((o["_id"], mpr_cnt))
+        if smr_candidates:
+            break
+
+    smr_candidates.sort(key=lambda item: -item[1])
+
+    boss_entry: dict[str, Any] | None = None
+    clean_entry: dict[str, Any] | None = None
+    cr_search_gids: list[int] = []
+
+    for smr_oid, mpr_cnt in smr_candidates:
+        cr_search_gids.append(smr_oid.group_id)
+        raw_er_gids = [smr_oid.group_id] + [
+            sg for sg in g.supergroups.get(smr_oid.group_id, ()) if _has_type(g.group(sg), er_tidx)
+        ]
+        # Prefer groups that have a DestructibilityResource, then the SMR's own group, smallest first!
+        cand_er_gids = sorted(
+            dict.fromkeys(gid for gid in raw_er_gids if _has_type(g.group(gid), er_tidx)),
+            key=lambda x: (
+                0 if (dr_tidx is not None and _has_type(g.group(x), dr_tidx)) else 1,
+                0 if x == smr_oid.group_id else 1,
+                g.group(x).num_objects,
+            ),
+        )
+        best_match = None
+        for egid in cand_er_gids:
+            gm = g.group(egid)
+            # Once we already found a strong match (with DR, or directly inside SMR's own group), skip huge world groups!
+            if best_match is not None and gm.num_objects > 14_000:
+                continue
+            if best_match is not None and best_match[2] is not None and (dr_tidx is None or not _has_type(gm, dr_tidx)):
+                break
+            try:
+                objs = game.read_group_local(egid, cache=False)
+            except Exception:
+                continue
+            drs_in_grp = [o for o in objs if o["_type"] == "DestructibilityResource"]
+            for o in objs:
+                if o["_type"] != "EntityResource":
+                    continue
+                comp_refs = o.get("EntityComponentResources") or ()
+                if not any(getattr(r, "target_id", None) == smr_oid for r in comp_refs):
+                    continue
+                dr_oid: ObjectId | None = None
+                dr_parts = 0
+                for r in comp_refs:
+                    tid = getattr(r, "target_id", None)
+                    if (
+                        tid is not None
+                        and tid.group_id == egid
+                        and 0 <= tid.object_index < len(objs)
+                        and objs[tid.object_index]["_type"] == "DestructibilityResource"
+                    ):
+                        dr_oid = tid
+                        dr_parts = len(objs[tid.object_index].get("ConvertedParts") or ())
+                        break
+                if dr_oid is None and drs_in_grp:
+                    best_dr = max(drs_in_grp, key=lambda d: len(d.get("ConvertedParts") or ()))
+                    if len(best_dr.get("ConvertedParts") or ()) > 0:
+                        dr_oid = best_dr["_id"]
+                        dr_parts = len(best_dr.get("ConvertedParts") or ())
+                child_cnt = sum(
+                    1
+                    for r in comp_refs
+                    if getattr(r, "target_id", None) is not None
+                    and getattr(r.target_id, "group_id", -1) == egid
+                    and 0 <= r.target_id.object_index < len(objs)
+                    and objs[r.target_id.object_index]["_type"] == "ChildEntityComponentResource"
+                )
+                score = (1 if dr_oid else 0, dr_parts, len(comp_refs), child_cnt, -gm.num_objects)
+                if best_match is None or score > best_match[0]:
+                    best_match = (score, o["_id"], dr_oid, egid, child_cnt)
+            # If this SMR's own group already holds its EntityResource and no candidate has a DR, we're done!
+            if best_match is not None and egid == smr_oid.group_id and not any(
+                dr_tidx is not None and _has_type(g.group(x), dr_tidx) for x in cand_er_gids
+            ):
+                break
+        if best_match is None:
+            continue
+        _, er_oid, dr_oid, egid, _child_cnt = best_match
+        entry = {
+            "entity_id": str(er_oid),
+            "group_id": egid,
+            "destructibility_id": str(dr_oid) if dr_oid else "",
+            "smr_id": str(smr_oid),
+            "part_count": mpr_cnt,
+            "joint_count": boss_joint_count,
+        }
+        if dr_oid is not None:
+            if boss_entry is None or mpr_cnt > boss_entry["part_count"]:
+                boss_entry = entry
+        else:
+            if clean_entry is None or mpr_cnt > clean_entry["part_count"]:
+                clean_entry = entry
+
+    # Step 3: Discover Drill Tentacles Boss Phase variant (254-joint tentacle skeleton)
+    drill_skel_oid: ObjectId | None = None
+    drill_joint_count = 254
+
+    def _scan_for_drill_skeleton(gids: list[int]) -> tuple[ObjectId | None, int]:
+        for gid in gids:
+            try:
+                for o in game.read_group_local(gid, cache=False):
+                    if o["_type"] != "Skeleton":
+                        continue
+                    joints = o.get("Joints") or ()
+                    if not (150 <= len(joints) <= 500):
+                        continue
+                    jnames = {j.get("Name", "") for j in joints}
+                    if "C_aTentacle_sjnt_0" in jnames and "C_bTentacle_sjnt_0" in jnames:
+                        return o["_id"], len(joints)
+            except Exception:
+                continue
+        return None, 0
+
+    # Fast path: subgroups of boss_super (~8 groups, ~35ms!)
+    cand_drill_skels: set[int] = set()
+    for sgid in boss_super:
+        for sub in g.group_subgroups(sgid):
+            if sub != boss_skel_oid.group_id and _has_type(g.group(sub), sk_tidx) and g.group(sub).num_objects <= 2000:
+                cand_drill_skels.add(sub)
+    drill_skel_oid, drill_joint_count = _scan_for_drill_skeleton(sorted(cand_drill_skels))
+    if drill_skel_oid is None:
+        fallback_skels = [
+            gid for gid in skel_gids if gid != boss_skel_oid.group_id and gid not in cand_drill_skels and g.group(gid).num_objects <= 2000
+        ]
+        drill_skel_oid, drill_joint_count = _scan_for_drill_skeleton(fallback_skels)
+
+    drill_entry: dict[str, Any] | None = None
+    if drill_skel_oid is not None:
+        best_drill = None
+        drill_supers = sorted(
+            (
+                sgid
+                for sgid in g.supergroups.get(drill_skel_oid.group_id, ())
+                if _has_type(g.group(sgid), smr_tidx) and _has_type(g.group(sgid), er_tidx)
+            ),
+            key=lambda x: (
+                0 if (dr_tidx is not None and _has_type(g.group(x), dr_tidx)) else 1,
+                g.group(x).num_objects,
+            ),
+        )
+        for sgid in drill_supers:
+            gm = g.group(sgid)
+            if best_drill is not None and gm.num_objects > 14_000:
+                continue
+            if best_drill is not None and best_drill[2] is not None and (dr_tidx is None or not _has_type(gm, dr_tidx)):
+                break
+            try:
+                objs = game.read_group_local(sgid, cache=False)
+            except Exception:
+                continue
+            drill_smrs = [
+                o
+                for o in objs
+                if o["_type"] == "SkinnedModelResource"
+                and getattr(o.get("Skeleton"), "target_id", None) == drill_skel_oid
+            ]
+            drs_in_grp = [o for o in objs if o["_type"] == "DestructibilityResource"]
+            for smr_o in drill_smrs:
+                mpr_cnt = len(smr_o.get("ModelPartResources") or ())
+                for er_o in objs:
+                    if er_o["_type"] != "EntityResource":
+                        continue
+                    comp_refs = er_o.get("EntityComponentResources") or ()
+                    if not any(getattr(r, "target_id", None) == smr_o["_id"] for r in comp_refs):
+                        continue
+                    dr_oid = None
+                    dr_parts = 0
+                    if drs_in_grp:
+                        best_dr = max(drs_in_grp, key=lambda d: len(d.get("ConvertedParts") or ()))
+                        dr_parts = len(best_dr.get("ConvertedParts") or ())
+                        if dr_parts > 0:
+                            dr_oid = best_dr["_id"]
+                    score = (1 if dr_oid else 0, dr_parts, mpr_cnt, -gm.num_objects)
+                    if best_drill is None or score > best_drill[0]:
+                        best_drill = (score, er_o["_id"], dr_oid, smr_o["_id"], mpr_cnt, sgid)
+        if best_drill is not None:
+            _, er_oid, dr_oid, smr_oid, mpr_cnt, sgid = best_drill
+            drill_entry = {
+                "entity_id": str(er_oid),
+                "group_id": sgid,
+                "destructibility_id": str(dr_oid) if dr_oid else "",
+                "smr_id": str(smr_oid),
+                "part_count": mpr_cnt,
+                "joint_count": drill_joint_count,
+            }
+
+    # Step 4: Resolve official CollectableRobot name/description if present directly in discovered groups
+    cr_tidx = _find_type_idx("CollectableRobot")
+    cr_name, cr_desc = "", ""
+    if cr_tidx is not None:
+        for cgid in dict.fromkeys(cr_search_gids + ([boss_entry["group_id"]] if boss_entry else [])):
+            if not _has_type(g.group(cgid), cr_tidx):
+                continue
+            try:
+                n, d, _ = _extract_collectable_robot_info(game, cgid)
+                if n:
+                    cr_name, cr_desc = n, d
+                    break
+            except Exception:
+                continue
     if not cr_name:
         cr_name = "Horus"
     if not cr_desc:
@@ -501,41 +800,144 @@ def _discover_horus_variants(
             "and machine production, though its ancient systems are prone to overheating."
         )
 
-    candidates = [
-        ("14110:7066", 14110, "14110:1000", "1624:64", 1864, "Horus — Complete Boss (1,229 joints, 1,864 hull parts + 102 turrets & heat sinks)"),
-        ("68784:265", 68784, "", "68784:11", 1812, "Horus — Clean Hull / Cinematic (1,229 joints, 1,812 hull parts)"),
-        ("23470:744", 23470, "23470:402", "23470:239", 258, "Horus — Drill Tentacles Boss Phase (254 joints, 258 parts + 18 drills)"),
-    ]
-    # If the user explicitly queried one of the alternate Horus entities directly, place it first
-    if str(entity_oid) != "14110:7066":
-        candidates.sort(key=lambda c: 0 if c[0] == str(entity_oid) else 1)
-
     variants: list[MachineVariantOption] = []
-    for ent_s, gid, dr_s, smr_s, pcnt, lbl in candidates:
-        try:
-            smr_oid = ObjectId.parse(smr_s)
-            game.graph.group(smr_oid.group_id)
-        except Exception:
-            continue
+    if boss_entry is not None:
         variants.append(
             MachineVariantOption(
                 variant_index=len(variants),
-                label=lbl,
-                destructibility_id=dr_s,
-                group_id=gid,
-                part_count=pcnt,
-                smr_id=smr_s,
+                label=(
+                    f"Horus — Complete Boss ({boss_entry['joint_count']:,} joints, "
+                    f"{boss_entry['part_count']:,} hull parts + turrets & heat sinks)"
+                ),
+                destructibility_id=boss_entry["destructibility_id"],
+                group_id=boss_entry["group_id"],
+                part_count=boss_entry["part_count"],
+                smr_id=boss_entry["smr_id"],
                 official_name=cr_name,
                 official_description=cr_desc,
-                entity_id=ent_s,
+                entity_id=boss_entry["entity_id"],
+            )
+        )
+    if clean_entry is not None:
+        variants.append(
+            MachineVariantOption(
+                variant_index=len(variants),
+                label=(
+                    f"Horus — Clean Hull / Cinematic ({clean_entry['joint_count']:,} joints, "
+                    f"{clean_entry['part_count']:,} hull parts)"
+                ),
+                destructibility_id="",
+                group_id=clean_entry["group_id"],
+                part_count=clean_entry["part_count"],
+                smr_id=clean_entry["smr_id"],
+                official_name=cr_name,
+                official_description=cr_desc,
+                entity_id=clean_entry["entity_id"],
+            )
+        )
+    if drill_entry is not None:
+        variants.append(
+            MachineVariantOption(
+                variant_index=len(variants),
+                label=(
+                    f"Horus — Drill Tentacles Boss Phase ({drill_entry['joint_count']:,} joints, "
+                    f"{drill_entry['part_count']:,} parts + drills)"
+                ),
+                destructibility_id=drill_entry["destructibility_id"],
+                group_id=drill_entry["group_id"],
+                part_count=drill_entry["part_count"],
+                smr_id=drill_entry["smr_id"],
+                official_name=cr_name,
+                official_description=cr_desc,
+                entity_id=drill_entry["entity_id"],
             )
         )
 
-    if not variants:
+    setattr(game, "_horus_variants_cache", variants)
+    return list(variants)
+
+
+def is_horus_entity(game: HFWGame, entity_oid: ObjectId) -> bool:
+    """Return True if `entity_oid` corresponds to one of the dynamically discovered Horus entities."""
+    oid_s = str(entity_oid)
+    cached = getattr(game, "_horus_variants_cache", None)
+    if cached is not None:
+        return any(v.entity_id == oid_s for v in cached)
+    etype = _group_object_type(game, entity_oid)
+    if etype == "ControlledEntityResource":
+        return False
+    if etype != "EntityResource" and oid_s not in _LEGACY_HORUS_ENTITY_IDS:
+        return False
+    return any(v.entity_id == oid_s for v in discover_horus_variants_dynamic(game))
+
+
+def _discover_horus_variants(
+    game: HFWGame,
+    entity_oid: ObjectId,
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[MachineVariantOption]] | None:
+    """Resolve Burning Shores FAS-BOR7 Horus (Titan) dynamically across ANY HFW PC patch version."""
+    oid_s = str(entity_oid)
+    etype = _group_object_type(game, entity_oid)
+
+    # Fast path: standard machines are `ControlledEntityResource` — never Horus (0.001ms)!
+    if etype == "ControlledEntityResource":
         return None
-    if direct_smr is None and variants[0].smr_id:
-        direct_smr = game.read_object(ObjectId.parse(variants[0].smr_id), read_subgroups=True)
-    return ce, direct_smr, variants
+    # Only probe dynamic Horus discovery if this is an `EntityResource` or a legacy v1.0.37 Horus ID
+    if etype != "EntityResource" and oid_s not in _LEGACY_HORUS_ENTITY_IDS:
+        return None
+
+    dyn_variants = discover_horus_variants_dynamic(game)
+    if not dyn_variants:
+        return None
+
+    matched_idx: int | None = None
+    for i, v in enumerate(dyn_variants):
+        if v.entity_id == oid_s:
+            matched_idx = i
+            break
+
+    # Seamless cross-patch redirect if caller passed a legacy v1.0.37 Horus ID (`14110:7066`, etc.)
+    # that is out-of-range or shifted on a newer HFW PC patch (e.g. v1.5.80)!
+    if matched_idx is None and oid_s in _LEGACY_HORUS_ENTITY_IDS:
+        want_kind = _LEGACY_HORUS_ENTITY_IDS[oid_s]
+        if want_kind == "clean" and len(dyn_variants) > 1:
+            matched_idx = 1
+        elif want_kind == "drill" and len(dyn_variants) > 2:
+            matched_idx = 2
+        else:
+            matched_idx = 0
+
+    if matched_idx is None:
+        return None
+
+    # Clone variants list and, if caller explicitly queried Clean/Drill directly, put it first
+    ordered = [
+        MachineVariantOption(
+            variant_index=i,
+            label=v.label,
+            destructibility_id=v.destructibility_id,
+            group_id=v.group_id,
+            part_count=v.part_count,
+            smr_id=v.smr_id,
+            official_name=v.official_name,
+            official_description=v.official_description,
+            entity_id=v.entity_id,
+        )
+        for i, v in enumerate(dyn_variants)
+    ]
+    if matched_idx != 0:
+        chosen = ordered.pop(matched_idx)
+        ordered.insert(0, chosen)
+        for i, v in enumerate(ordered):
+            v.variant_index = i
+
+    resolved_oid = ObjectId.parse(ordered[0].entity_id)
+    ce = game.read_object(resolved_oid, read_subgroups=True)
+    comps = [game.resolve_ref(r) for r in ce.get("EntityComponentResources", ())]
+    direct_smr = next((c for c in comps if c and c["_type"] == "SkinnedModelResource"), None)
+    if direct_smr is None and ordered[0].smr_id:
+        direct_smr = game.read_object(ObjectId.parse(ordered[0].smr_id), read_subgroups=True)
+    return ce, direct_smr, ordered
 
 
 def discover_machine_variants(
@@ -1069,9 +1471,51 @@ def resolve_machine_entity_id(
             "SELECT codename, display_name FROM entities WHERE group_id = ? AND object_index = ?",
             (oid.group_id, oid.object_index),
         ).fetchone()
+        row_code = str(row["codename"] or "") if row else ""
+        row_disp = str(row["display_name"] or "") if row else ""
+        is_horus_req = (
+            row_code.lower() in ("titan", "horus")
+            or row_disp.lower() == "horus"
+            or str(oid) in _LEGACY_HORUS_ENTITY_IDS
+        )
+        if is_horus_req:
+            # Verify against live game graph — auto-heal stale v1.0.37 IDs on newer patches (e.g. v1.5.80)!
+            dyn_h = discover_horus_variants_dynamic(game)
+            if not dyn_h:
+                raise LookupError(
+                    "Horus (Burning Shores DLC) was not found in this game installation's streaming archives."
+                )
+            try:
+                catalog.sync_horus_catalog(game)
+            except Exception:
+                pass
+            if not any(v.entity_id == str(oid) for v in dyn_h):
+                want_kind = _LEGACY_HORUS_ENTITY_IDS.get(str(oid), "boss")
+                pick = dyn_h[1] if (want_kind == "clean" and len(dyn_h) > 1) else (
+                    dyn_h[2] if (want_kind == "drill" and len(dyn_h) > 2) else dyn_h[0]
+                )
+                oid = ObjectId.parse(pick.entity_id)
+            return oid, "titan", "Horus"
+
+        gm = game.graph.groups.get(oid.group_id)
+        if gm is None or oid.object_index < 0 or oid.object_index >= gm.num_objects:
+            raise LookupError(
+                f"Entity {oid} is out of range for this game build (your HFW game patch may have changed "
+                f"since the catalog was built — click 'Rebuild Index' in Setup to refresh)."
+            )
         if row:
-            return oid, row["codename"], row["display_name"]
+            return oid, row_code, row_disp
         return oid, f"group_{oid.group_id}", f"Entity {machine_query}"
+
+    qlow = machine_query.strip().lower()
+    if qlow in ("horus", "titan", "fas-bor7", "fas-bor7 horus"):
+        dyn_h = discover_horus_variants_dynamic(game)
+        if dyn_h:
+            try:
+                catalog.sync_horus_catalog(game)
+            except Exception:
+                pass
+            return ObjectId.parse(dyn_h[0].entity_id), "titan", "Horus"
 
     matches = catalog.list_machines(machine_query)
     if not matches:
@@ -1080,11 +1524,19 @@ def resolve_machine_entity_id(
         raise LookupError(f"No machine or entity matching {machine_query!r} found in catalog.")
 
     # Prefer exact display_name or codename match with highest part_count & skeleton
-    qlow = machine_query.strip().lower()
     exact = [m for m in matches if m["display_name"].lower() == qlow or m["codename"].lower() == qlow]
     pool = exact or matches
     best = max(pool, key=lambda m: (m["has_skeleton"], m["has_destructibility"], m["part_count"]))
-    return ObjectId(best["group_id"], best["object_index"]), best["codename"], best["display_name"]
+    best_oid = ObjectId(best["group_id"], best["object_index"])
+    if str(best["codename"]).lower() in ("titan", "horus") or str(best["display_name"]).lower() == "horus":
+        dyn_h = discover_horus_variants_dynamic(game)
+        if dyn_h:
+            try:
+                catalog.sync_horus_catalog(game)
+            except Exception:
+                pass
+            return ObjectId.parse(dyn_h[0].entity_id), "titan", "Horus"
+    return best_oid, best["codename"], best["display_name"]
 
 
 def assemble_machine(

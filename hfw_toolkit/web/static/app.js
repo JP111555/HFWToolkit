@@ -27,7 +27,12 @@
     const res = await fetch(url, opts);
     if (!res.ok) {
       const txt = await res.text();
-      throw new Error(`${res.status}: ${txt}`);
+      let msg = txt;
+      try {
+        const parsed = JSON.parse(txt);
+        if (parsed && typeof parsed.detail === "string") msg = parsed.detail;
+      } catch (_) {}
+      throw new Error(`${res.status}: ${msg}`);
     }
     return res.json();
   }

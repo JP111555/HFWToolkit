@@ -1205,6 +1205,32 @@ class HFW_OT_ImportDevAsset(Operator):
         return {"FINISHED"}
 
 
+class HFW_OT_RefreshEmbeddedRigUI(Operator):
+    bl_idname = "hfw_toolkit.refresh_rig_ui"
+    bl_label = "Refresh Rig UI Script"
+    bl_description = "Update the embedded hfw_rig_ui.py script inside this .blend to the latest toolkit version without touching your rig or pose"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        toolkit_dir, _ = _get_prefs(context)
+        ui_src = toolkit_dir / "hfw_toolkit" / "blender" / "rig_ui_embedded.py"
+        if not ui_src.is_file():
+            self.report({"ERROR"}, f"Could not find rig_ui_embedded.py in: {toolkit_dir}")
+            return {"CANCELLED"}
+        src_text = ui_src.read_text(encoding="utf-8")
+        txt = bpy.data.texts.get("hfw_rig_ui.py") or bpy.data.texts.new("hfw_rig_ui.py")
+        txt.clear()
+        txt.write(src_text)
+        txt.use_module = True
+        ns = {"__name__": "hfw_rig_ui"}
+        exec(compile(src_text, "hfw_rig_ui.py", "exec"), ns)
+        reg_fn = ns.get("register")
+        if callable(reg_fn):
+            reg_fn()
+        self.report({"INFO"}, "Refreshed embedded hfw_rig_ui.py to latest version (save .blend to persist).")
+        return {"FINISHED"}
+
+
 class HFW_OT_BuildControlRig(Operator):
     bl_idname = "hfw_toolkit.build_control_rig"
     bl_label = "Build / Rebuild Control Rig"
@@ -1295,7 +1321,7 @@ class HFW_OT_MirrorControlRigPose(Operator):
     bl_description = "Mirror paired Left/Right Control Rig poses symmetrically across X=0 (wings, legs, arms, fingers, feathers, plasma intakes)"
     bl_options = {"REGISTER", "UNDO"}
 
-    source_side: StringProperty(default="L")
+    source_side: StringProperty(default="L", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1319,7 +1345,7 @@ class HFW_OT_PoseSerpentWave(Operator):
     bl_description = "Shape the Spline IK body / tail / trunk into a smooth sinusoidal slithering S-wave or ground coil"
     bl_options = {"REGISTER", "UNDO"}
 
-    style: StringProperty(default="wave")
+    style: StringProperty(default="wave", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1341,8 +1367,8 @@ class HFW_OT_ToggleSpinSpeed(Operator):
     bl_description = "Start or stop real-time playback spinning for machine Chainsaws or Drills/Grinders/Rotors"
     bl_options = {"REGISTER", "UNDO"}
 
-    prop_key: StringProperty(default="hfw_saw_speed")
-    target_speed: FloatProperty(default=1.0)
+    prop_key: StringProperty(default="hfw_saw_speed", options={"SKIP_SAVE"})
+    target_speed: FloatProperty(default=1.0, options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1494,7 +1520,7 @@ class HFW_OT_SetRigMode(Operator):
     bl_description = "Switch cleanly between Playing HFW Game Animation (0.0) and Full Player Control Rig Posing (1.0)"
     bl_options = {"REGISTER", "UNDO"}
 
-    to_control_rig: BoolProperty(default=True)
+    to_control_rig: BoolProperty(default=True, options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1514,9 +1540,9 @@ class HFW_OT_SwitchLimbIKFK(Operator):
     bl_description = "Switch Legs or Arms between IK and FK, auto-snapping the pose (zero pop!) and showing the active controls"
     bl_options = {"REGISTER", "UNDO"}
 
-    group: StringProperty(default="legs")
-    to_ik: BoolProperty(default=True)
-    snap_pose: BoolProperty(default=True)
+    group: StringProperty(default="legs", options={"SKIP_SAVE"})
+    to_ik: BoolProperty(default=True, options={"SKIP_SAVE"})
+    snap_pose: BoolProperty(default=True, options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1535,7 +1561,7 @@ class HFW_OT_SelectCtrlChain(Operator):
     bl_description = "Select the Chest controller or all Tail / Spine FK controls in Pose Mode with Individual Origins for smooth multi-bend"
     bl_options = {"REGISTER", "UNDO"}
 
-    group: StringProperty(default="tail")
+    group: StringProperty(default="tail", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1561,7 +1587,7 @@ class HFW_OT_ToggleBoneCollection(Operator):
     bl_label = "Toggle Control Category"
     bl_description = "Show or hide this category of Control Rig / Skeleton bones"
 
-    coll_name: StringProperty(default="Body_Main")
+    coll_name: StringProperty(default="Body_Main", options={"SKIP_SAVE"})
 
     def execute(self, context):
         arm = _find_active_hfw_armature(context)
@@ -1580,8 +1606,11 @@ class HFW_OT_ToggleBoneCollection(Operator):
         bc = all_c.get(self.coll_name)
         if bc is not None:
             bc.is_visible = not bc.is_visible
-            if bc.is_visible and getattr(bc, "parent", None) is not None:
-                bc.parent.is_visible = True
+            if bc.is_visible:
+                p = getattr(bc, "parent", None)
+                while p is not None:
+                    p.is_visible = True
+                    p = getattr(p, "parent", None)
         return {"FINISHED"}
 
 
@@ -1812,6 +1841,7 @@ class HFW_PT_PipelinePanel(Panel):
             row = layout.row(align=True)
             row.operator("hfw_toolkit.build_control_rig", text="Rebuild Rig", icon="ARMATURE_DATA")
             row.operator("hfw_toolkit.reset_ctrl_pose", text="Reset Pose", icon="LOOP_BACK")
+            col.operator("hfw_toolkit.refresh_rig_ui", text="Refresh Rig UI Script", icon="FILE_REFRESH")
 
         layout.separator()
         obj = context.active_object
@@ -1830,6 +1860,7 @@ _CLASSES = (
     HFW_OT_ImportCharacterPrompt,
     HFW_OT_ImportCharacterSelected,
     HFW_OT_ImportDevAsset,
+    HFW_OT_RefreshEmbeddedRigUI,
     HFW_OT_BuildControlRig,
     HFW_OT_BakeAnimToControlRig,
     HFW_OT_BakeControlRigToDeform,

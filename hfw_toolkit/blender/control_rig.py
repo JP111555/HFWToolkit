@@ -7759,20 +7759,44 @@ def select_ctrl_chain(arm_obj: Any, group: str = "tail") -> int:
         names = list(meta.get("appendage_ctrls") or [])
     else:
         names = list(meta.get("tail_ctrls" if group == "tail" else "spine_ctrls", []))
+    names = list(dict.fromkeys(n for n in names if n in arm_obj.pose.bones))
     if not names:
         return 0
 
-    bpy.context.view_layer.objects.active = arm_obj
-    if bpy.context.mode != "POSE":
-        bpy.ops.object.mode_set(mode="POSE")
+    try:
+        if arm_obj.hide_viewport:
+            arm_obj.hide_viewport = False
+        if arm_obj.hide_get():
+            arm_obj.hide_set(False)
+    except Exception:
+        pass
+    if bpy.context.active_object is not arm_obj or bpy.context.mode != "POSE":
+        if bpy.context.mode != "OBJECT":
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except Exception:
+                pass
+        bpy.context.view_layer.objects.active = arm_obj
+        try:
+            arm_obj.select_set(True)
+        except Exception:
+            pass
+        if bpy.context.mode != "POSE":
+            bpy.ops.object.mode_set(mode="POSE")
+
     slots = _get_rig_collection_slots(arm_obj)
     all_c = getattr(arm_obj.data, "collections_all", arm_obj.data.collections)
+
+    def _show_bc(bc: Any) -> None:
+        cur = bc
+        while cur is not None:
+            if not cur.is_visible:
+                cur.is_visible = True
+            cur = getattr(cur, "parent", None)
+
     def _show_c(cname: str | None) -> None:
         if cname and cname in all_c:
-            bc = all_c[cname]
-            bc.is_visible = True
-            if getattr(bc, "parent", None) is not None:
-                bc.parent.is_visible = True
+            _show_bc(all_c[cname])
 
     if group == "tail":
         _show_c(slots.get("tail", "Tail"))
@@ -7800,21 +7824,36 @@ def select_ctrl_chain(arm_obj: Any, group: str = "tail") -> int:
     elif group == "appendages":
         _show_c(slots.get("appendages"))
 
+    name_set = set(names)
+    for bc in all_c:
+        if any(nm in bc.bones for nm in name_set):
+            _show_bc(bc)
+
+    for nm in name_set:
+        pb = arm_obj.pose.bones.get(nm)
+        if pb is None:
+            continue
+        if hasattr(pb, "hide") and pb.hide:
+            pb.hide = False
+        b = getattr(pb, "bone", None)
+        if b is not None and hasattr(b, "hide") and b.hide:
+            b.hide = False
+
     for pb in arm_obj.pose.bones:
-        try:
-            pb.select = pb.name in names
-        except Exception:
-            pass
-        try:
-            pb.bone.select = pb.name in names
-        except Exception:
-            pass
+        sel = pb.name in name_set
+        if hasattr(pb, "select"):
+            pb.select = sel
+        b = getattr(pb, "bone", None)
+        if b is not None and hasattr(b, "select"):
+            b.select = sel
     if names and names[0] in arm_obj.data.bones:
         arm_obj.data.bones.active = arm_obj.data.bones[names[0]]
-    try:
-        bpy.context.scene.tool_settings.transform_pivot_point = "INDIVIDUAL_ORIGINS"
-    except Exception:
-        pass
+    if len(names) > 1:
+        try:
+            bpy.context.scene.tool_settings.transform_pivot_point = "INDIVIDUAL_ORIGINS"
+        except Exception:
+            pass
+    arm_obj.update_tag()
     return len(names)
 
 

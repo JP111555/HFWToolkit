@@ -39,6 +39,7 @@ from hfw_toolkit.extract import (
     extract_audio_items_to_dir,
     extract_music_cues_to_dir,
     has_pyav,
+    is_horus_entity,
     normalize_animation_category,
     render_channel_image,
     render_music_cue_mix,
@@ -153,6 +154,7 @@ class ToolkitServerState:
         self.config = config
         self.game = HFWGame(config)
         self.catalog = AssetCatalog(config.index_db_path)
+        self.catalog.sync_horus_catalog(self.game)
         self.dxc = DXCDisassembler(config)
         self.hash_dict = ShaderHashDictionary(config)
         self._asm_cache: OrderedDict[tuple[str, int], MachineAssembly] = OrderedDict()
@@ -195,8 +197,12 @@ class ToolkitServerState:
                 self._asm_cache.move_to_end(key)
                 return cached
         oid, code, disp = resolve_machine_entity_id(self.game, self.catalog, entity_id)
-        # Colossal Horus (`14110:7066`, 16.68M LOD0 tris) previews cleanly at LOD 2 (~2.45M tris, <2s)!
-        preview_lod = 2 if (code.lower() in ("titan", "horus") or str(oid) in ("14110:7066", "68784:265")) else 0
+        # Colossal Horus (16.68M LOD0 tris) previews cleanly at LOD 2 (~2.45M tris, <2s)!
+        preview_lod = 2 if (
+            code.lower() in ("titan", "horus")
+            or disp.lower() == "horus"
+            or is_horus_entity(self.game, oid)
+        ) else 0
         asm = assemble_machine(
             self.game,
             oid,
@@ -637,7 +643,11 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
         def _worker() -> None:
             try:
                 oid, code, disp = resolve_machine_entity_id(state.game, state.catalog, req.machine)
-                is_colossal = code.lower() in ("titan", "horus") or str(oid) in ("14110:7066", "68784:265")
+                is_colossal = (
+                    code.lower() in ("titan", "horus")
+                    or disp.lower() == "horus"
+                    or is_horus_entity(state.game, oid)
+                )
                 eff_lod = (2 if is_colossal else 0) if req.lod_index < 0 else req.lod_index
                 asm = assemble_machine(
                     state.game,
