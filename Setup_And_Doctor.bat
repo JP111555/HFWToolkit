@@ -18,7 +18,7 @@ for %%A in (%*) do (
 )
 
 call :ENSURE_VENV
-if errorlevel 1 (
+if not "!VENV_READY!"=="1" (
     pause
     exit /b 1
 )
@@ -65,7 +65,7 @@ if not exist ".venv\Scripts\python.exe" (
     call :CHECK_VENV_HEALTH
     if "!VENV_OK!"=="1" (
         set "VENV_READY=1"
-        goto :eof
+        exit /b 0
     )
     call :PRINT_DEP_FAIL_HELP
     exit /b 1
@@ -84,7 +84,7 @@ if "!VENV_OK!"=="1" (
             )
         )
     )
-    goto :eof
+    exit /b 0
 )
 
 echo.
@@ -101,7 +101,7 @@ if "!VENV_PY_OK!"=="1" (
     if "!VENV_OK!"=="1" (
         echo [HFWToolkit] Local environment ^(.venv^) repaired successfully.
         set "VENV_READY=1"
-        goto :eof
+        exit /b 0
     )
 )
 
@@ -116,7 +116,7 @@ if defined BEST_PY (
     if "!VENV_OK!"=="1" (
         echo [HFWToolkit] Rebuilt local environment ^(.venv^) successfully.
         set "VENV_READY=1"
-        goto :eof
+        exit /b 0
     )
 )
 
@@ -132,7 +132,7 @@ if errorlevel 1 (
     if exist ".venv" rmdir /s /q ".venv"
     exit /b 1
 )
-goto :eof
+exit /b 0
 
 :INSTALL_DEPS
 ".venv\Scripts\python.exe" -m pip --version >nul 2>&1
@@ -143,15 +143,15 @@ if errorlevel 1 (
 echo [HFWToolkit] Installing HFWToolkit dependencies ^(prebuilt binary wheels^)...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet 2>nul
 ".venv\Scripts\python.exe" -m pip install --prefer-binary -e .
-goto :eof
+exit /b 0
 
 :CHECK_VENV_HEALTH
 set "VENV_OK=0"
-if not exist ".venv\Scripts\python.exe" goto :eof
-for %%Z in (".venv\Scripts\python.exe") do if %%~zZ LSS 1024 goto :eof
+if not exist ".venv\Scripts\python.exe" exit /b 0
+for %%Z in (".venv\Scripts\python.exe") do if %%~zZ LSS 1024 exit /b 0
 ".venv\Scripts\python.exe" -c "import sys, pathlib, importlib.util; assert sys.version_info[0]==3 and sys.version_info[1] in range(11,99); import numpy, PIL, mmh3, texture2ddecoder, av, fastapi, uvicorn, hfw_toolkit; assert (importlib.util.find_spec('cramjam') or importlib.util.find_spec('lz4')); assert pathlib.Path(hfw_toolkit.__file__).resolve().is_relative_to(pathlib.Path.cwd().resolve())" >nul 2>&1
 if not errorlevel 1 set "VENV_OK=1"
-goto :eof
+exit /b 0
 
 :PRINT_DEP_FAIL_HELP
 echo.
@@ -227,12 +227,12 @@ for %%E in ("%USERPROFILE%\scoop\apps\python\current\python.exe" "%USERPROFILE%\
 REM 4. Probe PATH (python & python3; real Store/MSIX Python succeeds, fake Store stubs return nothing)
 for /f "delims=" %%P in ('where python 2^>nul') do call :CONSIDER_PYTHON "%%P"
 for /f "delims=" %%P in ('where python3 2^>nul') do call :CONSIDER_PYTHON "%%P"
-goto :eof
+exit /b 0
 
 :CONSIDER_PYTHON
 set "CAND=%~1"
-if not defined CAND goto :eof
-if not exist "%CAND%" goto :eof
+if not defined CAND exit /b 0
+if not exist "%CAND%" exit /b 0
 REM Prefer verified binary-wheel 64-bit Python 3.11-3.15 (tier 2) over untested future 3.16+ (tier 1) and 32-bit; skip <3.11.
 for /f "tokens=1,2,3,4,5,6 delims=|" %%A in ('call "%CAND%" -c "import sys; v=sys.version_info; sc=v[0]*10000+v[1]*100+v[2]; is64=int(sys.maxsize.bit_length() in range(33,129)); tier=2 if (v[0]==3 and v[1] in range(11,16)) else (1 if (v[0]==3 and v[1] in range(16,99)) else 0); rk=(tier*1000000)+(is64*100000)+sc if tier else 0; print(f'HFWPY|{rk}|{sc}|{v[0]}.{v[1]}.{v[2]}|{tier}|{sys.executable}')" 2^>nul') do (
     if "%%A"=="HFWPY" (
@@ -251,4 +251,4 @@ for /f "tokens=1,2,3,4,5,6 delims=|" %%A in ('call "%CAND%" -c "import sys; v=sy
         )
     )
 )
-goto :eof
+exit /b 0

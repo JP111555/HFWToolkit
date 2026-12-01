@@ -926,18 +926,21 @@ import hfw_toolkit.cli
             idx = txt.rfind(":ENSURE_VENV")
             assert idx > 0
 
-            # Test :CHECK_VENV_HEALTH on the REAL healthy workspace -> VENV_OK=1
+            # Test :ENSURE_VENV end-to-end on the REAL healthy workspace -> returns exit code 0 AND VENV_READY=1!
             p_ok = tmp_path / f"chk_ok_{fname}"
             p_ok.write_bytes(
                 (
                     "@echo off\r\nsetlocal EnableDelayedExpansion\r\n"
                     f'cd /d "{root}"\r\n'
-                    "call :CHECK_VENV_HEALTH\r\necho VENV_OK=!VENV_OK!\r\nexit /b 0\r\n"
+                    'set "REBUILD_VENV=0"\r\n'
+                    "call :ENSURE_VENV\r\nset EC=!errorlevel!\r\necho ENSURE_EC=!EC!\r\necho VENV_READY=!VENV_READY!\r\necho VENV_OK=!VENV_OK!\r\nexit /b 0\r\n"
                     + txt[idx:]
                 ).encode("ascii")
             )
             res_ok = subprocess.run(["cmd", "/c", str(p_ok)], capture_output=True, text=True, timeout=15)
-            assert res_ok.returncode == 0 and "VENV_OK=1" in res_ok.stdout, f"{res_ok.stdout}\n{res_ok.stderr}"
+            assert res_ok.returncode == 0, f"{res_ok.stdout}\n{res_ok.stderr}"
+            assert "ENSURE_EC=0" in res_ok.stdout, f":ENSURE_VENV leaked non-zero errorlevel: {res_ok.stdout}"
+            assert "VENV_READY=1" in res_ok.stdout and "VENV_OK=1" in res_ok.stdout, f"{res_ok.stdout}\n{res_ok.stderr}"
 
             # Test :CHECK_VENV_HEALTH on a 0-byte corrupted .venv/Scripts/python.exe -> VENV_OK=0 instantly (no Windows GUI popup!)
             corrupt_dir = tmp_path / f"corrupt_{fname.replace('.', '_')}"
