@@ -144,7 +144,13 @@
             <button id="btn-export-ue5" class="btn-ghost" title="Export rigged FBX + textures + ue5_import_machine.py">UE5 Rig + Shaders</button>
           </div>
           <div class="export-row" style="align-items:center;gap:6px;">
-            <label class="chk-inline" title="Generate non-destructive IK/FK/Wing/Spline Control Rig"><input type="checkbox" id="chk-ctrl-rig" checked /> Control Rig</label>
+            <select id="m-lod" class="compact-select" style="width:118px;" title="Mesh Level of Detail (Auto picks LOD 2 for colossal Horus, LOD 0 for all other machines)">
+              <option value="-1" selected>LOD: Auto</option>
+              <option value="0">LOD 0 (Hero)</option>
+              <option value="1">LOD 1 (High)</option>
+              <option value="2">LOD 2 (Med)</option>
+              <option value="3">LOD 3 (Fast)</option>
+            </select>
             <select id="m-anim-mode" class="compact-select" style="flex:1;">
               <option value="">Anims: None (Rest)</option>
               <option value="5">Anims: Showcase (5)</option>
@@ -158,20 +164,12 @@
               <option value="selected">Anims: Checked (0)</option>
             </select>
           </div>
-          <div class="export-row" style="align-items:center;gap:6px;">
-            <select id="m-lod" class="compact-select" style="width:118px;" title="Mesh Level of Detail (Auto picks LOD 2 for colossal Horus, LOD 0 for all other machines)">
-              <option value="-1" selected>LOD: Auto</option>
-              <option value="0">LOD 0 (Hero)</option>
-              <option value="1">LOD 1 (High)</option>
-              <option value="2">LOD 2 (Med)</option>
-              <option value="3">LOD 3 (Fast)</option>
-            </select>
-            <label class="chk-inline"><input type="checkbox" id="chk-unpack" /> Unpack</label>
-            <label class="chk-inline"><input type="checkbox" id="chk-pack" /> Pack</label>
-          </div>
-          <div class="export-row" style="align-items:center;gap:8px;">
-            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="chk-combine-anims-fbx" /> All-in-One FBX</label>
-            <label class="chk-inline" title="Strip root bone translation so machines animate in place without moving across the scene"><input type="checkbox" id="chk-strip-root-motion" /> In-Place (No Root Move)</label>
+          <div class="export-row export-checks">
+            <label class="chk-inline" title="Generate a basic runtime IK/FK control rig for quick posing and previews"><input type="checkbox" id="chk-ctrl-rig" checked /> Auto Control Rig</label>
+            <label class="chk-inline" title="Split HFW's channel-packed game textures (e.g. Normal, Roughness, and Reflectance in one image) into separate individual PNG maps (Color, Normal, Roughness, AO, Mask). Leave unchecked to keep native game-packed textures."><input type="checkbox" id="chk-unpack" /> Split Channel-Packed Textures</label>
+            <label class="chk-inline" title="Embed all texture image files inside the exported .blend file so it stays self-contained if moved or shared."><input type="checkbox" id="chk-pack" /> Embed Textures in .blend</label>
+            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="chk-combine-anims-fbx" /> All-in-One FBX (Rig + Tex + Anims)</label>
+            <label class="chk-inline" title="Strip root-bone translation so machines animate in place without moving across the scene"><input type="checkbox" id="chk-strip-root-motion" /> In-Place (No Root Movement)</label>
           </div>
         </div>
 
@@ -192,12 +190,6 @@
             <button id="ch-btn-export-sel-blend" class="btn-primary" style="flex:1;">Export .blend</button>
             <button id="ch-btn-export-sel-ue5" class="btn-ghost">UE5 Rig + Shaders</button>
           </div>
-          <div class="export-row" style="align-items:center;gap:6px;">
-            <label class="chk-inline"><input type="checkbox" id="ch-chk-ctrl-rig" checked /> Rig</label>
-            <label class="chk-inline"><input type="checkbox" id="ch-chk-headgear" checked /> Headgear</label>
-            <label class="chk-inline"><input type="checkbox" id="ch-chk-hair" checked /> Hair</label>
-            <label class="chk-inline"><input type="checkbox" id="ch-chk-pack" /> Pack</label>
-          </div>
           <div class="export-row">
             <select id="ch-anim-mode" class="compact-select" style="flex:1;">
               <option value="">Anims: None (Rest)</option>
@@ -211,9 +203,13 @@
               <option value="selected">Anims: Checked (0)</option>
             </select>
           </div>
-          <div class="export-row" style="align-items:center;gap:8px;">
-            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="ch-chk-combine-anims-fbx" /> All-in-One FBX</label>
-            <label class="chk-inline" title="Strip root bone translation so characters animate in place without moving across the scene"><input type="checkbox" id="ch-chk-strip-root-motion" /> In-Place (No Root Move)</label>
+          <div class="export-row export-checks">
+            <label class="chk-inline" title="Generate a basic runtime IK/FK control rig for quick posing and previews"><input type="checkbox" id="ch-chk-ctrl-rig" checked /> Auto Control Rig</label>
+            <label class="chk-inline" title="Include the outfit's headgear mesh when supported"><input type="checkbox" id="ch-chk-headgear" checked /> Include Headgear</label>
+            <label class="chk-inline" title="Include braided character hair meshes"><input type="checkbox" id="ch-chk-hair" checked /> Include Hair</label>
+            <label class="chk-inline" title="Embed all texture image files inside the exported .blend file so it stays self-contained if moved or shared."><input type="checkbox" id="ch-chk-pack" /> Embed Textures in .blend</label>
+            <label class="chk-inline" title="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file so you only import one file"><input type="checkbox" id="ch-chk-combine-anims-fbx" /> All-in-One FBX (Rig + Tex + Anims)</label>
+            <label class="chk-inline" title="Strip root-bone translation so characters animate in place without moving across the scene"><input type="checkbox" id="ch-chk-strip-root-motion" /> In-Place (No Root Movement)</label>
           </div>
         </div>
 
@@ -224,8 +220,8 @@
             <button id="as-btn-export-blend" class="btn-primary" style="flex:1;">Export .blend</button>
             <button id="as-btn-export-ue5" class="btn-ghost">UE5 FBX + Shaders</button>
           </div>
-          <div class="export-row">
-            <label class="chk-inline"><input type="checkbox" id="as-chk-pack" /> Pack Textures Into .blend</label>
+          <div class="export-row export-checks">
+            <label class="chk-inline" title="Embed all texture image files inside the exported .blend file so it stays self-contained if moved or shared."><input type="checkbox" id="as-chk-pack" /> Embed Textures in .blend</label>
           </div>
         </div>
 
@@ -386,6 +382,21 @@
 
   <!-- Glossary Tooltip Popover -->
   <div class="glossary-pop hidden" id="glossary-pop"></div>
+
+  <!-- Non-Invasive Corner Tip: Blender Add-on Discovery -->
+  <aside class="corner-tip hidden" id="blender-addon-tip" role="note" aria-label="Blender Add-on Tip">
+    <div class="corner-tip-head">
+      <span class="corner-tip-title">Only importing into Blender?</span>
+      <button class="corner-tip-close" id="btn-dismiss-blender-tip" title="Dismiss tip" aria-label="Dismiss tip">✕</button>
+    </div>
+    <p class="corner-tip-body">
+      You can use the <strong>HFW Toolkit Blender Add-on</strong> directly inside Blender (<code>Sidebar → HFW Toolkit</code>) to import machines, characters, animations, and work with rigs &amp; shaders without needing this Web UI.
+    </p>
+    <div class="corner-tip-actions">
+      <button class="btn-ghost corner-tip-btn" id="btn-tip-install-addon">Install Blender Add-on</button>
+      <span class="corner-tip-status hidden" id="tip-addon-status"></span>
+    </div>
+  </aside>
 
   <!-- Setup, Updates & System Runtime Modal -->
   <div class="modal-backdrop hidden" id="setup-modal">

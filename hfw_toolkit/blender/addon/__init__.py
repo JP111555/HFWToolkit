@@ -715,11 +715,19 @@ class HFWToolkitSceneProps(PropertyGroup):
     selected_variant: EnumProperty(name="Variant", items=_query_variants, update=_on_variant_changed)
     variant_index: IntProperty(name="Variant Index", default=0, min=0, max=20)
     lod_index: IntProperty(name="LOD", description="0 = Highest detail", default=0, min=0, max=4)
-    include_broken_states: BoolProperty(name="Include Broken Plate States", default=True)
-    enable_detail_nodes: BoolProperty(name="Wire Detail Array Nodes", default=True)
+    include_broken_states: BoolProperty(
+        name="Include Damaged Armor States",
+        description="Also import hidden damaged/broken armor plate meshes so you can toggle them on or off",
+        default=True,
+    )
+    enable_detail_nodes: BoolProperty(
+        name="Micro-Detail Shaders",
+        description="Wire Guerrilla's tiling micro-detail normal and roughness nodes onto materials",
+        default=True,
+    )
     build_control_rig: BoolProperty(
-        name="Auto-Build IK/FK Control Rig",
-        description="Attach non-destructive DEF+MCH+CTRL Control Rig with full IK/FK limbs, fingers, toes & zero ghost animation",
+        name="Auto-Generate Control Rig",
+        description="Generate a basic runtime IK/FK control rig for quick posing and previews",
         default=True,
     )
     anim_import_mode: EnumProperty(
@@ -763,8 +771,19 @@ class HFWToolkitSceneProps(PropertyGroup):
     anim_browser_target_label: StringProperty(name="Target", default="")
     show_anim_browser: BoolProperty(name="Animation Browser", default=False)
     show_rig_overrides: BoolProperty(name="Category Influences", default=False)
-    unpack_textures: BoolProperty(name="Unpack Textures (Separate Maps)", default=False)
-    pack_textures: BoolProperty(name="Pack Textures Into .blend", default=False)
+    unpack_textures: BoolProperty(
+        name="Split Channel-Packed Textures",
+        description=(
+            "Split HFW's channel-packed game textures (e.g. Normal, Roughness, and Reflectance stored in one image) "
+            "into separate individual PNG maps (Color, Normal, Roughness, AO, Mask). Leave unchecked to keep native game-packed textures"
+        ),
+        default=False,
+    )
+    pack_textures: BoolProperty(
+        name="Embed Textures Inside .blend",
+        description="Pack all texture image files inside the .blend file so it stays self-contained if moved or shared",
+        default=False,
+    )
 
     # --- Live Machine Shader Controls ---
     muscle_preset: EnumProperty(
@@ -1755,12 +1774,11 @@ class HFW_PT_MainPanel(Panel):
             row_lod = layout.row(align=True)
             row_lod.prop(props, "lod_index")
             row_lod.prop(props, "build_control_rig", text="Control Rig", toggle=True)
-            row_opt = layout.row(align=True)
-            row_opt.prop(props, "include_broken_states", text="Broken Plates")
-            row_opt.prop(props, "enable_detail_nodes", text="Micro-Detail")
-            row_tx = layout.row(align=True)
-            row_tx.prop(props, "pack_textures", text="Pack Tex")
-            row_tx.prop(props, "unpack_textures", text="Unpack")
+            col_opt = layout.column(align=True)
+            col_opt.prop(props, "include_broken_states", text="Include Damaged Armor")
+            col_opt.prop(props, "enable_detail_nodes", text="Micro-Detail Shaders")
+            col_opt.prop(props, "unpack_textures", text="Split Channel-Packed Textures")
+            col_opt.prop(props, "pack_textures", text="Embed Textures Inside .blend")
             op_r = layout.row()
             op_r.scale_y = 1.25
             op_r.operator("hfw_toolkit.import_machine", icon="IMPORT")
@@ -1779,12 +1797,12 @@ class HFW_PT_MainPanel(Panel):
             cbox.prop(props, "selected_outfit", text="Outfit")
             cbox.prop(props, "selected_head_swap", text="Head")
             row_opt = cbox.row(align=True)
-            row_opt.prop(props, "char_headgear", text="Headgear", toggle=True)
-            row_opt.prop(props, "char_include_hair", text="Hair", toggle=True)
+            row_opt.prop(props, "char_headgear", text="Include Headgear", toggle=True)
+            row_opt.prop(props, "char_include_hair", text="Include Hair", toggle=True)
             row_lod = cbox.row(align=True)
             row_lod.prop(props, "char_hair_lod", text="Hair LOD")
             row_lod.prop(props, "build_control_rig", text="Control Rig", toggle=True)
-            cbox.prop(props, "pack_textures")
+            cbox.prop(props, "pack_textures", text="Embed Textures Inside .blend")
             op_r = cbox.row()
             op_r.scale_y = 1.2
             op_r.operator("hfw_toolkit.import_character_selected", icon="IMPORT")
@@ -1794,9 +1812,8 @@ class HFW_PT_MainPanel(Panel):
             col.prop(props, "asset_category", text="Category")
             col.prop(props, "asset_search", text="", icon="VIEWZOOM")
             col.prop(props, "selected_asset", text="Asset")
-            row_lod = layout.row(align=True)
-            row_lod.prop(props, "lod_index")
-            row_lod.prop(props, "pack_textures", text="Pack Tex", toggle=True)
+            col.prop(props, "lod_index")
+            col.prop(props, "pack_textures", text="Embed Textures Inside .blend")
             op_r = layout.row()
             op_r.scale_y = 1.25
             op_r.operator("hfw_toolkit.import_dev_asset", icon="IMPORT")

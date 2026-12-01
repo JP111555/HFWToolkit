@@ -1157,6 +1157,38 @@
     await api("/api/open-blend", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ open_folder: true }) });
   });
 
+  // Non-invasive bottom-right Blender Add-on discovery tip (persists dismissal in localStorage)
+  const blenderTip = $("#blender-addon-tip");
+  if (blenderTip) {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem("hfw_hide_blender_tip") === "1"; } catch {}
+    if (!dismissed) blenderTip.classList.remove("hidden");
+
+    $("#btn-dismiss-blender-tip")?.addEventListener("click", () => {
+      blenderTip.classList.add("hidden");
+      try { localStorage.setItem("hfw_hide_blender_tip", "1"); } catch {}
+    });
+
+    $("#btn-tip-install-addon")?.addEventListener("click", async () => {
+      const btn = $("#btn-tip-install-addon");
+      const st = $("#tip-addon-status");
+      if (!st) return;
+      btn.disabled = true;
+      st.className = "corner-tip-status";
+      st.classList.remove("hidden");
+      st.textContent = "Installing...";
+      try {
+        await api("/api/install-addon", { method: "POST" });
+        st.textContent = "Installed! Enable 'HFW Toolkit' in Blender → Edit → Preferences → Add-ons.";
+      } catch (e) {
+        st.className = "corner-tip-status err";
+        st.textContent = e.message || "Install failed";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   // Global keyboard shortcuts: `/` focuses active navigator search, `Esc` closes modal
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
