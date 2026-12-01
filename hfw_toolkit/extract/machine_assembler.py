@@ -1539,6 +1539,53 @@ def resolve_machine_entity_id(
     return best_oid, best["codename"], best["display_name"]
 
 
+def resolve_machine_variant_skeleton(
+    game: HFWGame,
+    entity_oid: ObjectId,
+    variant_index: int | None = None,
+    *,
+    extract_skel: bool = True,
+) -> tuple[ObjectId, str, SkeletonData | None]:
+    """Fast variant-aware skeleton resolver (zero mesh decoding!) for animation discovery & animation-only packs.
+
+    Returns `(resolved_entity_oid, skeleton_id, SkeletonData | None)`.
+    If `variant_index` is None and `entity_oid` already matches a specific variant entity (e.g. Horus Drill Tentacles),
+    that variant is preserved instead of snapping back to variant 0.
+    """
+    ce, smr, variants = discover_machine_variants(game, entity_oid)
+    resolved_oid = entity_oid
+    if variants:
+        if variant_index is None:
+            matched = next((i for i, v in enumerate(variants) if v.entity_id == str(entity_oid)), 0)
+            vidx = matched
+        else:
+            vidx = max(0, min(int(variant_index), len(variants) - 1))
+        sel = variants[vidx]
+        if sel.entity_id and sel.entity_id != str(resolved_oid):
+            resolved_oid = ObjectId.parse(sel.entity_id)
+            ce = game.read_object(resolved_oid, read_subgroups=True)
+        if sel.smr_id:
+            smr = game.read_object(ObjectId.parse(sel.smr_id), read_subgroups=True)
+        elif smr is None or (sel.entity_id and sel.entity_id != str(entity_oid)):
+            comps = [game.resolve_ref(r) for r in ce.get("EntityComponentResources", ())]
+            smr = next((c for c in comps if c and c.get("_type") == "SkinnedModelResource"), smr)
+
+    skel_obj = game.resolve_ref(smr.get("Skeleton")) if smr is not None else None
+    if skel_obj is None:
+        comps = [game.resolve_ref(r) for r in ce.get("EntityComponentResources", ())]
+        for c in comps:
+            if c and c.get("_type") in ("SkinnedModelResource", "GraphAnimationManagerResource"):
+                cand = game.resolve_ref(c.get("Skeleton"))
+                if cand is not None:
+                    skel_obj = cand
+                    break
+    if skel_obj is None:
+        return resolved_oid, "", None
+    skel_id = str(skel_obj["_id"])
+    skel_data = extract_skeleton(game, skel_obj) if extract_skel else None
+    return resolved_oid, skel_id, skel_data
+
+
 def assemble_machine(
     game: HFWGame,
     entity_oid: ObjectId,

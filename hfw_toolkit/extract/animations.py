@@ -936,21 +936,40 @@ def discover_entity_animations(
             cat_filter = None
 
     candidate_groups: list[int] = []
-    if asset_kind == "machine" and entity_group_id is not None:
-        candidate_groups.append(entity_group_id)
-        try:
-            sg_ranked: list[tuple[int, int]] = []
-            for sg in game.graph.group_subgroups(entity_group_id):
-                if sg in candidate_groups or sg == 1:
-                    continue
-                cnt = sum(1 for t in game.graph.group_types(sg) if t == "SkeletonAnimationResource")
-                if cnt > 0:
-                    sg_ranked.append((cnt, sg))
-            sg_ranked.sort(reverse=True)
-            for _cnt, sg in sg_ranked:
-                candidate_groups.append(sg)
-        except Exception:
-            pass
+    if asset_kind == "machine" and (entity_group_id is not None or target_skeleton_id):
+        if entity_group_id is not None:
+            candidate_groups.append(entity_group_id)
+            try:
+                sg_ranked: list[tuple[int, int]] = []
+                for sg in game.graph.group_subgroups(entity_group_id):
+                    if sg in candidate_groups or sg == 1:
+                        continue
+                    cnt = sum(1 for t in game.graph.group_types(sg) if t == "SkeletonAnimationResource")
+                    if cnt > 0:
+                        sg_ranked.append((cnt, sg))
+                sg_ranked.sort(reverse=True)
+                for _cnt, sg in sg_ranked:
+                    candidate_groups.append(sg)
+            except Exception:
+                pass
+        # Also discover SkeletonAnimationResource groups referencing this machine's Skeleton directly
+        # (essential for multi-variant / DLC boss entities like Horus Clean Hull v1, Horus Boss v0 beach/cutscene
+        # groups 33957/72277/72103/5196, and Horus Drill Tentacles v2 group 62691!).
+        if target_skeleton_id and ":" in target_skeleton_id:
+            try:
+                skel_gid = int(target_skeleton_id.split(":", 1)[0])
+                sup_ranked: list[tuple[int, int]] = []
+                for sg in game.graph.supergroups.get(skel_gid, ()):
+                    if sg in candidate_groups or sg == 1:
+                        continue
+                    cnt = sum(1 for t in game.graph.group_types(sg) if t == "SkeletonAnimationResource")
+                    if cnt > 0:
+                        sup_ranked.append((cnt, sg))
+                sup_ranked.sort(reverse=True)
+                for _cnt, sg in sup_ranked:
+                    candidate_groups.append(sg)
+            except Exception:
+                pass
     else:
         desired_skel = target_skeleton_id
         if not desired_skel or desired_skel not in (FEMALE_HUMAN_SKELETON_ID, MALE_HUMAN_SKELETON_ID):
@@ -1232,6 +1251,21 @@ def remap_animation_to_blender_basis(
 
     root_like = {"rootbone", "groundbone", "hipsbone", "c_hips_sjnt_0", "pelvis"}
 
+    # Identify the primary body child below rootBone (e.g. hipsBone or first tentacle root) so we can safely
+    # detect world-map-baked root anchors (like Horus Burning Shores beach coordinates at ~4,800m!) without
+    # disturbing clips whose child translation intentionally cancels a root offset.
+    body_child_src: int | None = None
+    for cand_nm in ("hipsbone", "c_hips_sjnt_0", "pelvis", "c_gyro_sjnt_0"):
+        for src_i, jname in enumerate(decoded.joint_names):
+            if jname.lower() == cand_nm:
+                body_child_src = src_i
+                break
+        if body_child_src is not None:
+            break
+    if body_child_src is None and len(decoded.joint_names) > 2:
+        body_child_src = 2
+
+    reorigined_root = False
     for k, (src_i, dst_i, bname) in enumerate(matched_pairs):
         out_names.append(bname)
         dst_j = target_skeleton.joints[dst_i]
@@ -1260,7 +1294,7 @@ def remap_animation_to_blender_basis(
         else:
             rest_local = rest_world
 
-        inv_rest_local = np.linalg.inv(rest_local)
+        rest_rot = rest_local[:3, :3]
         rest_t, rest_q_xyzw, rest_s = _mat4_to_trs_xyzw(rest_local)
 
         use_t = bool(decoded.has_trans_track[src_i])
@@ -1269,35 +1303,69 @@ def remap_animation_to_blender_basis(
         use_r = bool(decoded.has_rot_track[src_i])
         use_s = bool(decoded.has_scale_track[src_i])
 
-        for f in range(F):
-            anim_local = np.eye(4, dtype=np.float64)
-            q_xyzw = decoded.rotations_xyzw[f, src_i] if use_r else rest_q_xyzw
-            t_vec = decoded.translations[f, src_i] if use_t else rest_t
-            s_vec = decoded.scales[f, src_i] if use_s else rest_s
-            rmat = _quat_xyzw_to_mat3(q_xyzw)
-            anim_local[:3, 0] = rmat[:, 0] * float(s_vec[0])
-            anim_local[:3, 1] = rmat[:, 1] * float(s_vec[1])
-            anim_local[:3, 2] = rmat[:, 2] * float(s_vec[2])
-            anim_local[:3, 3] = t_vec.astype(np.float64)
+        # Vectorized basis transform: `inv_rest_local @ anim_local` where `rest_local` has orthonormal `rest_rot`:
+        #   bt = rest_rot^T @ (t_anim - rest_t) = (t_anim - rest_t) @ rest_rot
+        #   bq = conj(rest_q) * q_anim
+        #   bs = s_anim
+        if use_t:
+            t_arr = decoded.translations[:, src_i, :].astype(np.float64)
+            out_loc[:, k, :] = ((t_arr - rest_t.astype(np.float64)) @ rest_rot).astype(np.float32)
 
-            basis = inv_rest_local @ anim_local
-            bt, bq_xyzw, bs = _mat4_to_trs_xyzw(basis)
-            out_loc[f, k, :] = bt
-            out_rot[f, k, 0] = bq_xyzw[3]
-            out_rot[f, k, 1] = bq_xyzw[0]
-            out_rot[f, k, 2] = bq_xyzw[1]
-            out_rot[f, k, 3] = bq_xyzw[2]
-            out_scale[f, k, :] = bs
+        if use_r:
+            qa = decoded.rotations_xyzw[:, src_i, :].astype(np.float64)
+            rx, ry, rz, rw = (
+                -float(rest_q_xyzw[0]),
+                -float(rest_q_xyzw[1]),
+                -float(rest_q_xyzw[2]),
+                float(rest_q_xyzw[3]),
+            )
+            qx, qy, qz, qw = qa[:, 0], qa[:, 1], qa[:, 2], qa[:, 3]
+            bx = rw * qx + rx * qw + ry * qz - rz * qy
+            by = rw * qy - rx * qz + ry * qw + rz * qx
+            bz = rw * qz + rx * qy - ry * qx + rz * qw
+            bw = rw * qw - rx * qx - ry * qy - rz * qz
+            bnorm = np.sqrt(bw * bw + bx * bx + by * by + bz * bz)
+            safe = bnorm > 1e-8
+            bw = np.where(safe, bw / np.where(safe, bnorm, 1.0), 1.0)
+            bx = np.where(safe, bx / np.where(safe, bnorm, 1.0), 0.0)
+            by = np.where(safe, by / np.where(safe, bnorm, 1.0), 0.0)
+            bz = np.where(safe, bz / np.where(safe, bnorm, 1.0), 0.0)
+            rot_wxyz = np.stack((bw, bx, by, bz), axis=-1).astype(np.float32)
+            if F > 1:
+                dots = np.sum(rot_wxyz[:-1] * rot_wxyz[1:], axis=1)
+                flips = np.cumprod(np.where(dots < 0.0, -1.0, 1.0)).astype(np.float32)
+                rot_wxyz[1:] *= flips[:, None]
+            out_rot[:, k, :] = rot_wxyz
 
-        for f in range(1, F):
-            if float(np.dot(out_rot[f - 1, k], out_rot[f, k])) < 0.0:
-                out_rot[f, k] = -out_rot[f, k]
+        if use_s:
+            out_scale[:, k, :] = decoded.scales[:, src_i, :].astype(np.float32)
 
-        if strip_root_motion and is_root_motion_bone(bname, dst_j.parent_index):
+        is_root_b = is_root_motion_bone(bname, dst_j.parent_index)
+        if strip_root_motion and is_root_b:
             # Lock root-bone translation to (0, 0, 0) on every frame so the animation plays cleanly in-place
             # while keeping root rotation (turns) and all hips/body/limb animations intact!
             out_loc[:, k, :] = 0.0
             out_has_loc[k] = True
+        elif use_t and is_root_b:
+            # Auto re-origin baked world-map coordinates (e.g. Horus Burning Shores boss clips anchored at
+            # [-310, -4833, +243]m = ~4.85 km from origin, outside Blender's 1 km default viewport clip!).
+            # Subtracting `loc[0]` places frame 0 cleanly at `(0, 0, 0)` while preserving real root traversal.
+            r0_loc = out_loc[0, k, :]
+            if float(np.linalg.norm(r0_loc)) > 25.0:
+                should_reorigin = True
+                if body_child_src is not None and body_child_src != src_i:
+                    raw_r0 = decoded.translations[0, src_i, :].astype(np.float64)
+                    raw_q0 = decoded.rotations_xyzw[0, src_i, :].astype(np.float64)
+                    raw_c0 = decoded.translations[0, body_child_src, :].astype(np.float64)
+                    body_w0 = raw_r0 + _quat_xyzw_to_mat3(raw_q0) @ raw_c0
+                    if float(np.linalg.norm(body_w0 - raw_r0)) >= float(np.linalg.norm(body_w0)):
+                        should_reorigin = False
+                if should_reorigin:
+                    out_loc[:, k, :] = out_loc[:, k, :] - r0_loc[None, :]
+                    out_has_loc[k] = True
+                    reorigined_root = True
+            if not out_has_loc[k] and float(np.max(np.abs(out_loc[:, k, :]))) > 1e-4:
+                out_has_loc[k] = True
         elif use_t and float(np.max(np.abs(out_loc[:, k, :]))) > 1e-4:
             out_has_loc[k] = True
         if use_r:

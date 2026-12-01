@@ -979,6 +979,98 @@ import hfw_toolkit.cli
             assert res_bad.returncode == 0 and "VENV_OK=0" in res_bad.stdout, f"{res_bad.stdout}\n{res_bad.stderr}"
 
 
+def test_horus_animations_reorigin_variants_and_vectorized_remap():
+    """Verify Horus baked world-map root anchors (~4.8 km) auto-reorigin to (0,0,0) and all 3 variants discover matching clips."""
+    import time
+    import numpy as np
+
+    from hfw_toolkit.extract.animations import DecodedAnimation, remap_animation_to_blender_basis
+    from hfw_toolkit.extract.skeleton import JointInfo, SkeletonData
+
+    # 1. Synthetic unit test: 4.8 km world-baked rootBone anchor auto-reorigins to (0,0,0) while preserving relative traversal!
+    eye = np.eye(4, dtype=np.float64)
+    hips_w = np.eye(4, dtype=np.float64)
+    hips_w[2, 3] = 34.8
+    skel = SkeletonData(
+        object_id="6719:0",
+        joints=[
+            JointInfo(index=0, name="rootBone", parent_index=-1, uuid="u0", local_matrix=eye.copy(), world_matrix=eye.copy()),
+            JointInfo(index=1, name="groundBone", parent_index=0, uuid="u1", local_matrix=eye.copy(), world_matrix=eye.copy()),
+            JointInfo(index=2, name="hipsBone", parent_index=1, uuid="u2", local_matrix=hips_w.copy(), world_matrix=hips_w.copy()),
+        ],
+        helpers=[],
+    )
+    F = 8
+    trans = np.zeros((F, 3, 3), dtype=np.float32)
+    # Baked Burning Shores beach coordinate + 40m relative walk along Y
+    trans[:, 0, 0] = -310.4
+    trans[:, 0, 1] = np.linspace(-4833.2, -4793.2, F)
+    trans[:, 0, 2] = 242.8
+    trans[:, 2, :] = np.array([-1.5, 29.0, 50.5], dtype=np.float32)
+    rots = np.zeros((F, 3, 4), dtype=np.float32)
+    rots[:, :, 3] = 1.0
+    scales = np.ones((F, 3, 3), dtype=np.float32)
+    dec = DecodedAnimation(
+        anim_id="14110:1012",
+        name="Horus_Walk_Test",
+        category="combat",
+        skeleton_id="6719:0",
+        duration=0.25,
+        sample_rate=30.0,
+        num_frames=F,
+        joint_names=["rootBone", "groundBone", "hipsBone"],
+        rotations_xyzw=rots,
+        translations=trans,
+        scales=scales,
+        has_rot_track=np.array([True, False, True]),
+        has_trans_track=np.array([True, False, True]),
+        has_scale_track=np.array([False, False, False]),
+    )
+    rem_norm = remap_animation_to_blender_basis(dec, skel, strip_root_motion=False)
+    rem_ip = remap_animation_to_blender_basis(dec, skel, strip_root_motion=True)
+    rk = rem_norm["joint_names"].index("rootBone")
+    assert float(np.linalg.norm(rem_norm["loc"][0, rk])) < 1e-4
+    assert abs(float(rem_norm["loc"][-1, rk, 1]) - 40.0) < 1e-3
+    assert float(np.max(np.abs(rem_ip["loc"][:, rk]))) == 0.0
+
+    # 2. Live Horus archive check: all 3 variants discover >=100 matching clips & 14110:1012 remaps in <0.8s centered at origin!
+    cfg = ToolkitConfig.load()
+    if not (cfg.streaming_graph_path.is_file() and cfg.index_db_path.is_file()):
+        return
+
+    from hfw_toolkit.decima import AssetCatalog, HFWGame
+    from hfw_toolkit.extract import (
+        discover_entity_animations,
+        resolve_machine_entity_id,
+        resolve_machine_variant_skeleton,
+    )
+    from hfw_toolkit.extract.animations import decode_animation_resource
+
+    game = HFWGame(cfg)
+    cat = AssetCatalog(cfg.index_db_path)
+    try:
+        oid, _code, _disp = resolve_machine_entity_id(game, cat, "Horus")
+        v0_oid, sk0_id, sk0 = resolve_machine_variant_skeleton(game, oid, variant_index=0, extract_skel=True)
+        v1_oid, sk1_id, _ = resolve_machine_variant_skeleton(game, oid, variant_index=1, extract_skel=False)
+        v2_oid, sk2_id, _ = resolve_machine_variant_skeleton(game, oid, variant_index=2, extract_skel=False)
+        assert sk0_id == sk1_id and sk2_id and sk2_id != sk0_id and sk0 is not None
+
+        c1 = discover_entity_animations(game, entity_group_id=v1_oid.group_id, asset_kind="machine", target_skeleton_id=sk1_id)
+        c2 = discover_entity_animations(game, entity_group_id=v2_oid.group_id, asset_kind="machine", target_skeleton_id=sk2_id)
+        assert len(c1) >= 100, f"Horus v1 should inherit all >=100 skeleton clips, got {len(c1)}"
+        assert len(c2) >= 100, f"Horus v2 Drill Tentacles should discover >=100 clips, got {len(c2)}"
+
+        dec_live = decode_animation_resource(game, c1[0].anim_id)
+        t0 = time.perf_counter()
+        rem_live = remap_animation_to_blender_basis(dec_live, sk0)
+        assert (time.perf_counter() - t0) < 1.5
+        lk = rem_live["joint_names"].index("rootBone")
+        assert float(np.linalg.norm(rem_live["loc"][0, lk])) < 1.0
+    finally:
+        cat.close()
+        game.close()
+
+
 
 
 

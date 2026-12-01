@@ -755,6 +755,11 @@ class HFWToolkitSceneProps(PropertyGroup):
         min=1,
         max=2000,
     )
+    strip_root_motion: BoolProperty(
+        name="In-Place (No Root Movement)",
+        description="Strip root-bone translation so animations play in place without moving across the scene",
+        default=False,
+    )
     anim_browser_items: CollectionProperty(type=HFWAnimationBrowserItem)
     anim_browser_index: IntProperty(name="Active Animation", default=0)
     anim_browser_category: EnumProperty(
@@ -1040,6 +1045,8 @@ class HFW_OT_ImportMachine(Operator):
         anim_arg = _resolve_addon_anim_arg(props)
         if anim_arg:
             cmd.extend(["--animations", anim_arg])
+            if props.strip_root_motion:
+                cmd.append("--strip-root-motion")
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -1104,6 +1111,8 @@ class HFW_OT_ImportCharacterPrompt(Operator):
         anim_arg = _resolve_addon_anim_arg(props)
         if anim_arg:
             cmd.extend(["--animations", anim_arg])
+            if props.strip_root_motion:
+                cmd.append("--strip-root-motion")
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -1166,6 +1175,8 @@ class HFW_OT_ImportCharacterSelected(Operator):
         anim_arg = _resolve_addon_anim_arg(props)
         if anim_arg:
             cmd.extend(["--animations", anim_arg])
+            if props.strip_root_motion:
+                cmd.append("--strip-root-motion")
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -1422,6 +1433,12 @@ class HFW_OT_ScanAnimations(Operator):
             "--limit", "0",
             "--json",
         ]
+        if kind == "machine" and props.import_mode == "MACHINES":
+            try:
+                vidx = int(props.selected_variant)
+            except Exception:
+                vidx = int(props.variant_index)
+            cmd.extend(["--variant", str(vidx)])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             self.report({"ERROR"}, f"Animation scan failed: {proc.stderr[-250:] or proc.stdout[-250:]}")
@@ -1519,6 +1536,8 @@ class HFW_OT_ImportAnimationsToActiveRig(Operator):
             "--animations", anim_arg,
             "--out", str(pack_dir),
         ]
+        if props.strip_root_motion:
+            cmd.append("--strip-root-motion")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             self.report({"ERROR"}, f"Animation pack export failed: {proc.stderr[-250:] or proc.stdout[-250:]}")
@@ -1661,6 +1680,8 @@ def _draw_anim_options_block(layout, props, arm=None):
     hdr.label(text="In-Game Animations (No Cap!)", icon="ACTION")
     hdr.operator("hfw_toolkit.scan_animations", text="Scan / Browse", icon="VIEWZOOM")
     abox.prop(props, "anim_import_mode", text="Mode")
+    if props.anim_import_mode != "NONE":
+        abox.prop(props, "strip_root_motion", text="In-Place (No Root Movement)")
     if props.anim_import_mode == "CATEGORY":
         abox.prop(props, "anim_category", text="Type")
     elif props.anim_import_mode == "SHOWCASE":

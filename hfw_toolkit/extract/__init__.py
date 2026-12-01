@@ -70,6 +70,7 @@ from hfw_toolkit.extract.machine_assembler import (
     discover_machine_variants,
     is_horus_entity,
     resolve_machine_entity_id,
+    resolve_machine_variant_skeleton,
 )
 from hfw_toolkit.extract.materials import MaterialInfo, TechniqueInfo, TextureBindingInfo, VariableBindingInfo, parse_material
 from hfw_toolkit.extract.meshes import DecodedMesh, DecodedPrimitive, decode_mesh_hierarchy

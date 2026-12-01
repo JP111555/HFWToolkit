@@ -45,6 +45,7 @@ from hfw_toolkit.extract import (
     render_music_cue_mix,
     resolve_character_prompt,
     resolve_machine_entity_id,
+    resolve_machine_variant_skeleton,
     summarize_animation_categories,
     unpack_texture_set,
 )
@@ -1524,15 +1525,19 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
         return {"job_id": job_id}
 
     @app.get("/api/animations/{kind}/{target}")
-    def api_animations_list(kind: str, target: str, category: str = "", q: str = "", limit: int = 0):
+    def api_animations_list(kind: str, target: str, variant: int | None = None, category: str = "", q: str = "", limit: int = 0):
         """Discover ALL compatible HFW `EA08` animations with categories & plain-English descriptions."""
         try:
             if kind == "machine":
                 oid, _code, disp = resolve_machine_entity_id(state.game, state.catalog, target)
+                v_oid, skel_id, _ = resolve_machine_variant_skeleton(
+                    state.game, oid, variant_index=variant, extract_skel=False
+                )
                 all_clips = discover_entity_animations(
                     state.game,
-                    entity_group_id=oid.group_id,
+                    entity_group_id=v_oid.group_id,
                     asset_kind="machine",
+                    target_skeleton_id=skel_id or None,
                     limit=None,
                 )
                 label = disp

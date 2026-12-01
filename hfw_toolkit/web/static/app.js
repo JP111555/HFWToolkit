@@ -194,7 +194,7 @@
 
       renderMachinesList();
       renderMidList();
-      loadEntityAnimations("machine", data.entity_id);
+      loadEntityAnimations("machine", data.entity_id, variantIdx);
       if (data.materials.length) {
         selectMaterial(data.materials[0].material_id);
       }
@@ -257,9 +257,10 @@
     }
   }
 
-  async function loadEntityAnimations(kind, target) {
+  async function loadEntityAnimations(kind, target, variantIdx = null) {
     try {
-      const adata = await api(`/api/animations/${encodeURIComponent(kind)}/${encodeURIComponent(target)}?limit=0`);
+      const vqs = kind === "machine" && variantIdx !== null ? `&variant=${encodeURIComponent(variantIdx)}` : "";
+      const adata = await api(`/api/animations/${encodeURIComponent(kind)}/${encodeURIComponent(target)}?limit=0${vqs}`);
       if (currentEntityKind !== kind) return;
       currentAnims = adata;
       if ($("#m-anim-total")) $("#m-anim-total").textContent = adata.total;

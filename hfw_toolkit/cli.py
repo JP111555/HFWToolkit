@@ -74,6 +74,7 @@ from hfw_toolkit.extract import (
     normalize_animation_category,
     resolve_character_prompt,
     resolve_machine_entity_id,
+    resolve_machine_variant_skeleton,
     summarize_animation_categories,
     write_audio_file,
 )
@@ -1057,14 +1058,17 @@ def _cmd_animations(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
         if sub == "list":
             if args.machine:
                 oid, _code, disp = resolve_machine_entity_id(game, cat, args.machine)
+                v_arg = getattr(args, "variant", None)
+                v_oid, skel_id, _ = resolve_machine_variant_skeleton(game, oid, variant_index=v_arg, extract_skel=False)
                 all_clips = discover_entity_animations(
                     game,
-                    entity_group_id=oid.group_id,
+                    entity_group_id=v_oid.group_id,
                     asset_kind="machine",
+                    target_skeleton_id=skel_id or None,
                     limit=None,
                 )
                 kind_lbl = "machine"
-                target_lbl = f"{disp} ({oid})"
+                target_lbl = f"{disp} ({v_oid})"
             else:
                 gender = (
                     "male"
@@ -1148,17 +1152,21 @@ def _cmd_animations(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
             spec = (args.animations or "all").strip()
             if args.machine:
                 oid, code, disp = resolve_machine_entity_id(game, cat, args.machine)
-                asm = assemble_machine(
-                    game,
-                    oid,
-                    codename=code,
-                    display_name=disp,
-                    variant_index=0,
-                    lod_index=0,
-                    include_broken_states=False,
-                )
-                skel = asm.skeleton
-                ent_gid = oid.group_id
+                v_arg = getattr(args, "variant", None)
+                v_oid, _skel_id, skel = resolve_machine_variant_skeleton(game, oid, variant_index=v_arg, extract_skel=True)
+                if skel is None:
+                    asm = assemble_machine(
+                        game,
+                        oid,
+                        codename=code,
+                        display_name=disp,
+                        variant_index=v_arg or 0,
+                        lod_index=2,
+                        include_broken_states=False,
+                    )
+                    skel = asm.skeleton
+                    v_oid = ObjectId.parse(asm.entity_id)
+                ent_gid = v_oid.group_id
                 akind = "machine"
                 gender = "female"
                 default_stem = re.sub(r"[^A-Za-z0-9_]+", "_", disp).strip("_") or "machine"
@@ -1344,6 +1352,7 @@ def main(argv: list[str] | None = None) -> int:
     an_sub = p_an.add_subparsers(dest="anim_cmd", required=True)
     p_an_ls = an_sub.add_parser("list", help="List available EA08 animation clips with categories & plain-English descriptions")
     p_an_ls.add_argument("--machine", default="", help="Machine name, codename, or 'group:idx'")
+    p_an_ls.add_argument("--variant", type=int, default=None, help="Optional machine variant index (e.g. 0=Horus Boss, 2=Horus Drill Tentacles)")
     p_an_ls.add_argument("--character", default="", help="Character name/gender (e.g. Aloy, Erend, male)")
     p_an_ls.add_argument("--category", default="", help="Filter by category (combat, movement, idle, jump, emote, mounted; comma-separated or 'all')")
     p_an_ls.add_argument("--query", "-q", default="", help="Search text across clip names, descriptions & event names")
@@ -1352,6 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_an_pk = an_sub.add_parser("export-pack", help="Fast animation-only pack export (assembly.json + animations.npz) for adding clips onto an existing Blender rig")
     p_an_pk.add_argument("--machine", default="", help="Machine name, codename, or 'group:idx'")
+    p_an_pk.add_argument("--variant", type=int, default=None, help="Optional machine variant index (e.g. 0=Horus Boss, 2=Horus Drill Tentacles)")
     p_an_pk.add_argument("--character", default="", help="Character name/gender (e.g. Aloy, female, male)")
     p_an_pk.add_argument("--animations", default="all", help="Animation selection: 'all', 'category:combat', 'category:movement,jump', N clips, or comma-separated ObjectIds")
     p_an_pk.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")

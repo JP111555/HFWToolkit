@@ -5925,6 +5925,7 @@ def import_bundle_into_scene(
     arm_obj["hfw_entity_id"] = manifest["entity_id"]
     arm_obj["hfw_codename"] = manifest["codename"]
     arm_obj["hfw_variant"] = variant
+    arm_obj["hfw_skeleton_id"] = str(manifest.get("skeleton_id", ""))
     arm_obj["hfw_asset_kind"] = asset_kind
     if shader_controls:
         arm_obj["hfw_variant_profile"] = str(shader_controls.get("profile", "standard"))
