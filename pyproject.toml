@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,12 @@ name = "hfw-toolkit"
 version = "0.2.0"
 description = "Horizon Forbidden West PC Decima Rigged Machine Assembler (Blender 4.2+/5.x & UE5), DXIL Material/Shader Deep-Dive Studio, and Music/SFX/Voicelines Audio Extractor"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "av>=14.0.0",
-    "lz4",
+    "cramjam>=2.8",
     "mmh3",
     "numpy",
     "pillow",

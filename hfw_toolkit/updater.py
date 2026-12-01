@@ -22,7 +22,8 @@ from hfw_toolkit.config import ToolkitConfig
 GITHUB_OWNER = "JP111555"
 GITHUB_REPO = "HFWToolkit"
 DEFAULT_UPDATE_BRANCH = "main"
-MIN_PYTHON_VERSION = (3, 10)
+MIN_PYTHON_VERSION = (3, 11)
+MAX_VERIFIED_PYTHON_VERSION = (3, 15)
 VERSION_STAMP_FILE = ".hfw_version.json"
 
 # Paths preserved verbatim during ZIP-based in-place updates
@@ -86,12 +87,15 @@ def _probe_python_exe(exe: Path, timeout: float = 3.0) -> dict[str, Any] | None:
         if vt is None or vt[:2] < MIN_PYTHON_VERSION:
             return None
         resolved = Path(parts[3].strip()) if len(parts) >= 4 and parts[3].strip() else exe.resolve()
+        arch = parts[2].strip()
+        verified_wheels = (MIN_PYTHON_VERSION <= vt[:2] <= MAX_VERIFIED_PYTHON_VERSION) and ("64" in arch)
         return {
             "path": str(resolved),
             "version": f"{vt[0]}.{vt[1]}.{vt[2]}",
             "version_tuple": list(vt),
-            "arch": parts[2].strip(),
+            "arch": arch,
             "compatible": True,
+            "verified_wheels": verified_wheels,
         }
     except Exception:
         return None
@@ -243,8 +247,13 @@ def detect_system_pythons(toolkit_dir: Path | None = None) -> dict[str, Any]:
     )
 
     cur_vt = (sys.version_info.major, sys.version_info.minor, sys.version_info.micro)
-    newest = probed[0] if probed else None
-    upgrade_available = bool(newest and tuple(newest["version_tuple"]) > cur_vt)
+    verified_candidates = [p for p in probed if p.get("verified_wheels")]
+    newest = verified_candidates[0] if verified_candidates else (probed[0] if probed else None)
+    upgrade_available = bool(
+        newest
+        and newest.get("verified_wheels")
+        and tuple(newest["version_tuple"]) > cur_vt
+    )
     in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
 
     return {
@@ -526,7 +535,7 @@ def apply_update(
     if reinstall_deps:
         try:
             r_pip = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-e", str(tdir), "--no-build-isolation", "--quiet"],
+                [sys.executable, "-m", "pip", "install", "--prefer-binary", "-e", str(tdir), "--quiet"],
                 capture_output=True,
                 text=True,
                 timeout=120.0,

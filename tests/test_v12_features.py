@@ -843,6 +843,140 @@ print("UE5_ALL_IN_ONE_INPLACE_OK", len(acts), len(packed_imgs))
         game.close()
 
 
+def test_python315_wheel_deps_lz4_cramjam_and_venv_self_healing(tmp_path: Path):
+    """Verify cramjam LZ4 backend + pure-Python fallback, pyproject binary-wheel deps, CLI guard, and .bat .venv self-healing."""
+    import subprocess
+    import sys
+    import tomllib
+
+    from hfw_toolkit.decima.dsar import LZ4_BACKEND, _lz4_block_decompress_py, decompress_lz4_block
+
+    root = Path(__file__).resolve().parent.parent
+
+    # 1. pyproject.toml uses cramjam (has prebuilt Windows cp311-cp315 wheels) instead of C-build-requiring lz4
+    pp = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = pp["project"]["dependencies"]
+    assert any(d.startswith("cramjam") for d in deps), deps
+    assert not any(d == "lz4" or d.startswith("lz4 ") or d.startswith("lz4>") or d.startswith("lz4=") for d in deps), deps
+
+    # 2. cramjam backend + pure-Python fallback both match bit-exact (including overlapping RLE matches & long literals)
+    assert LZ4_BACKEND in ("cramjam", "lz4")
+    import cramjam
+
+    payload = (b"A" * 400) + (b"HorizonForbiddenWest_" * 300) + bytes(range(256)) * 8 + (b"\x00\xff" * 200)
+    comp = bytes(cramjam.lz4.compress_block(payload))
+    # Strip 4-byte prepended uncompressed size header written by cramjam.lz4.compress_block
+    raw_block = comp[4:]
+    assert decompress_lz4_block(raw_block, len(payload)) == payload
+    assert _lz4_block_decompress_py(raw_block, len(payload)) == payload
+
+    # 3. Live DSAR verification if HFW game files are present
+    cfg = ToolkitConfig.load()
+    if cfg.package_dir.is_dir():
+        from hfw_toolkit.decima.dsar import BinaryStorageFile
+
+        core = next(cfg.package_dir.glob("*.core"), None)
+        if core is not None:
+            bf = BinaryStorageFile(core)
+            try:
+                tested = 0
+                for _off, coff, sz, csz, ctype in bf.chunks:
+                    if ctype != 0:
+                        bf._fp.seek(coff)
+                        cbytes = bf._fp.read(csz)
+                        d_fast = decompress_lz4_block(cbytes, sz)
+                        d_py = _lz4_block_decompress_py(cbytes, sz)
+                        assert len(d_fast) == sz and d_fast == d_py
+                        tested += 1
+                        if tested >= 8:
+                            break
+                assert tested >= 1
+            finally:
+                bf.close()
+
+    # 4. CLI friendly missing-dependency guard (simulates missing numpy without ugly "Did you mean: 'runpy'?" traceback)
+    guard_probe = tmp_path / "probe_cli_guard.py"
+    guard_probe.write_text(
+        f"""
+import importlib.util, sys
+sys.path.insert(0, r"{root}")
+_orig = importlib.util.find_spec
+def _fake(name, *a, **kw):
+    if name == "numpy":
+        return None
+    return _orig(name, *a, **kw)
+importlib.util.find_spec = _fake
+import hfw_toolkit.cli
+""",
+        encoding="utf-8",
+    )
+    r_guard = subprocess.run([sys.executable, str(guard_probe)], capture_output=True, text=True, timeout=15)
+    assert r_guard.returncode == 1
+    assert "Missing required Python packages" in r_guard.stderr
+    assert "numpy" in r_guard.stderr
+    assert "Setup_And_Doctor.bat --repair" in r_guard.stderr
+    assert "Did you mean: 'runpy'" not in r_guard.stderr
+
+    # 5. Windows .bat launcher health-check detects BOTH healthy .venv AND broken/empty .venv!
+    if sys.platform == "win32":
+        for fname in ("Setup_And_Doctor.bat", "Launch_HFW_Studio.bat"):
+            txt = (root / fname).read_text(encoding="ascii")
+            assert "[!]" not in txt, f"{fname} contains unescaped [!] under EnableDelayedExpansion"
+            assert ":CHECK_VENV_HEALTH" in txt and "--prefer-binary" in txt and "--repair" in txt
+            idx = txt.rfind(":ENSURE_VENV")
+            assert idx > 0
+
+            # Test :CHECK_VENV_HEALTH on the REAL healthy workspace -> VENV_OK=1
+            p_ok = tmp_path / f"chk_ok_{fname}"
+            p_ok.write_bytes(
+                (
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n"
+                    f'cd /d "{root}"\r\n'
+                    "call :CHECK_VENV_HEALTH\r\necho VENV_OK=!VENV_OK!\r\nexit /b 0\r\n"
+                    + txt[idx:]
+                ).encode("ascii")
+            )
+            res_ok = subprocess.run(["cmd", "/c", str(p_ok)], capture_output=True, text=True, timeout=15)
+            assert res_ok.returncode == 0 and "VENV_OK=1" in res_ok.stdout, f"{res_ok.stdout}\n{res_ok.stderr}"
+
+            # Test :CHECK_VENV_HEALTH on a 0-byte corrupted .venv/Scripts/python.exe -> VENV_OK=0 instantly (no Windows GUI popup!)
+            corrupt_dir = tmp_path / f"corrupt_{fname.replace('.', '_')}"
+            (corrupt_dir / ".venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+            (corrupt_dir / ".venv" / "Scripts" / "python.exe").write_bytes(b"")
+            p_cor = tmp_path / f"chk_cor_{fname}"
+            p_cor.write_bytes(
+                (
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n"
+                    f'cd /d "{corrupt_dir}"\r\n'
+                    "call :CHECK_VENV_HEALTH\r\necho VENV_OK=!VENV_OK!\r\nexit /b 0\r\n"
+                    + txt[idx:]
+                ).encode("ascii")
+            )
+            res_cor = subprocess.run(["cmd", "/c", str(p_cor)], capture_output=True, text=True, timeout=10)
+            assert res_cor.returncode == 0 and "VENV_OK=0" in res_cor.stdout, f"{res_cor.stdout}\n{res_cor.stderr}"
+
+            # Test :CHECK_VENV_HEALTH on a REAL empty Python .venv (no numpy — exact failed-install state!) -> VENV_OK=0!
+            empty_dir = tmp_path / f"empty_{fname.replace('.', '_')}"
+            subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(empty_dir / ".venv")],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            p_bad = tmp_path / f"chk_bad_{fname}"
+            p_bad.write_bytes(
+                (
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\n"
+                    f'cd /d "{empty_dir}"\r\n'
+                    "call :CHECK_VENV_HEALTH\r\necho VENV_OK=!VENV_OK!\r\nexit /b 0\r\n"
+                    + txt[idx:]
+                ).encode("ascii")
+            )
+            res_bad = subprocess.run(["cmd", "/c", str(p_bad)], capture_output=True, text=True, timeout=15)
+            assert res_bad.returncode == 0 and "VENV_OK=0" in res_bad.stdout, f"{res_bad.stdout}\n{res_bad.stderr}"
+
+
+
 
 
 

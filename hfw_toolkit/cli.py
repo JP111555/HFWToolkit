@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -12,6 +13,44 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+
+
+def _check_runtime_dependencies() -> None:
+    """Exit with a clear, actionable fix if required packages are missing from the active Python."""
+    required = [
+        ("numpy", "numpy"),
+        ("PIL", "pillow"),
+        ("mmh3", "mmh3"),
+        ("texture2ddecoder", "texture2ddecoder"),
+        ("fastapi", "fastapi"),
+        ("uvicorn", "uvicorn"),
+    ]
+    missing = [pkg for mod, pkg in required if importlib.util.find_spec(mod) is None]
+    if importlib.util.find_spec("cramjam") is None and importlib.util.find_spec("lz4") is None:
+        missing.append("cramjam")
+    if not missing:
+        return
+    in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    print("=" * 72, file=sys.stderr)
+    print(" [ERROR] Missing required Python packages for HFWToolkit", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    print(f"  Active Python : {sys.executable} (v{py_ver}, {'venv' if in_venv else 'system'})", file=sys.stderr)
+    print(f"  Missing       : {', '.join(missing)}", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("  Note: HFWToolkit uses its own private '.venv' folder inside the", file=sys.stderr)
+    print("        HFWToolkit directory. Installing packages globally with", file=sys.stderr)
+    print("        'pip install numpy' will NOT install them into '.venv'.", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("  How to fix:", file=sys.stderr)
+    print("    1. Double-click 'Setup_And_Doctor.bat' (or run 'Setup_And_Doctor.bat --repair')", file=sys.stderr)
+    print("       to automatically repair '.venv' with prebuilt binary packages.", file=sys.stderr)
+    print(f'    2. Or manually run: "{sys.executable}" -m pip install --prefer-binary -e .', file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    raise SystemExit(1)
+
+
+_check_runtime_dependencies()
 
 from hfw_toolkit.blender import build_blend_headless, export_assembly_bundle
 from hfw_toolkit.config import ToolkitConfig
@@ -115,6 +154,12 @@ def _cmd_doctor(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
     print(f"  RTTI Types Loaded : {diag['rtti_type_count']:,} Decima types ready ({dt:.2f}s)")
     print(f"  DXCompiler DLL    : {diag['dxc_path']} [{'OK' if diag['dxc_found'] else 'MISSING'}]")
     print(f"  Audio Codec (PyAV): {'OK (Sony ATRAC9 + WAV/FLAC/MP3/OGG)' if has_pyav() else 'MISSING (run: pip install av)'}")
+    try:
+        from hfw_toolkit.decima.dsar import LZ4_BACKEND
+
+        print(f"  DSAR LZ4 Decoder  : OK ({LZ4_BACKEND})")
+    except Exception:
+        pass
     print(f"  Blender Exe       : {diag['blender_exe']} [{'OK' if diag['blender_found'] else 'NOT FOUND'}]")
     try:
         from hfw_toolkit.updater import detect_system_pythons, get_local_version_info

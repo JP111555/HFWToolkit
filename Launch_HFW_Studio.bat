@@ -3,12 +3,16 @@ setlocal EnableDelayedExpansion
 title HFWToolkit - Material, Rig ^& Shader Studio
 cd /d "%~dp0"
 
-set "UPGRADE_PY=0"
+set "REBUILD_VENV=0"
 set "DO_UPDATE=0"
 set "PASSTHROUGH="
 for %%A in (%*) do (
     if /I "%%~A"=="--upgrade-python" (
-        set "UPGRADE_PY=1"
+        set "REBUILD_VENV=1"
+    ) else if /I "%%~A"=="--repair" (
+        set "REBUILD_VENV=1"
+    ) else if /I "%%~A"=="--reinstall" (
+        set "REBUILD_VENV=1"
     ) else if /I "%%~A"=="--update" (
         set "DO_UPDATE=1"
     ) else (
@@ -16,47 +20,10 @@ for %%A in (%*) do (
     )
 )
 
-call :FIND_NEWEST_PYTHON
-
-if "%UPGRADE_PY%"=="1" (
-    if exist ".venv" (
-        if defined BEST_PY (
-            echo [HFWToolkit] Rebuilding .venv using newest system Python !BEST_PY_VER! - !BEST_PY!
-            rmdir /s /q ".venv"
-        ) else (
-            echo [!] Cannot rebuild .venv: no system Python 3.10+ found. Keeping existing .venv.
-        )
-    )
-)
-
-if not exist ".venv\Scripts\python.exe" (
-    if not defined BEST_PY (
-        echo [!] Could not find Python 3.10+ on this PC.
-        echo     Please install Python 3.12+ from https://www.python.org/downloads/
-        echo     Tip: In the installer, check "Add python.exe to PATH" and "Install py launcher".
-        pause
-        exit /b 1
-    )
-    echo [HFWToolkit] Creating virtual environment with newest system Python !BEST_PY_VER!:
-    echo              !BEST_PY!
-    "!BEST_PY!" -m venv .venv
-    if errorlevel 1 (
-        echo [!] Failed to create .venv using !BEST_PY!.
-        pause
-        exit /b 1
-    )
-    echo [HFWToolkit] Installing dependencies...
-    ".venv\Scripts\python.exe" -m pip install --upgrade pip
-    ".venv\Scripts\python.exe" -m pip install -e .
-) else (
-    for /f "delims=" %%V in ('call ".venv\Scripts\python.exe" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')" 2^>nul') do set "VENV_PY_VER=%%V"
-    if defined BEST_PY_VER if defined VENV_PY_VER (
-        ".venv\Scripts\python.exe" -c "import sys; b=tuple(map(int, '!BEST_PY_VER!'.split('.'))); sys.exit(0 if b > sys.version_info[:3] else 1)" 2>nul
-        if not errorlevel 1 (
-            echo [HFWToolkit] Note: Local .venv uses Python !VENV_PY_VER!, while Python !BEST_PY_VER! is installed on your system.
-            echo              Run "Launch_HFW_Studio.bat --upgrade-python" anytime to upgrade .venv cleanly.
-        )
-    )
+call :ENSURE_VENV
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
 
 if "%DO_UPDATE%"=="1" (
@@ -73,14 +40,157 @@ echo.
 set "RC=%errorlevel%"
 if not "%RC%"=="0" (
     echo.
-    echo [!] HFWToolkit Studio exited with code %RC%.
+    echo [ERROR] HFWToolkit Studio exited with code %RC%.
 )
 pause
 exit /b %RC%
+
+:ENSURE_VENV
+set "VENV_READY=0"
+call :FIND_NEWEST_PYTHON
+
+if "%REBUILD_VENV%"=="1" (
+    if exist ".venv" (
+        if defined BEST_PY (
+            echo [HFWToolkit] Rebuilding local Python environment ^(.venv^) using Python !BEST_PY_VER! - !BEST_PY!
+            rmdir /s /q ".venv"
+        ) else (
+            echo [WARN] Cannot rebuild .venv: no system Python 3.11+ found. Keeping existing .venv.
+        )
+    )
+)
+
+if not exist ".venv\Scripts\python.exe" (
+    if not defined BEST_PY (
+        echo.
+        echo ========================================================================
+        echo  [ERROR] Could not find Python 3.11+ ^(64-bit^) on this PC.
+        echo ========================================================================
+        echo  Please install Python 3.13 or 3.14 ^(64-bit^) from:
+        echo    https://www.python.org/downloads/
+        echo  Tip: In the installer, check "Add python.exe to PATH" and
+        echo       "Install py launcher", then re-run this script.
+        echo ========================================================================
+        exit /b 1
+    )
+    call :CREATE_VENV
+    if errorlevel 1 exit /b 1
+    call :INSTALL_DEPS
+    call :CHECK_VENV_HEALTH
+    if "!VENV_OK!"=="1" (
+        set "VENV_READY=1"
+        goto :eof
+    )
+    call :PRINT_DEP_FAIL_HELP
+    exit /b 1
+)
+
+call :CHECK_VENV_HEALTH
+if "!VENV_OK!"=="1" (
+    set "VENV_READY=1"
+    if "!BEST_TIER!"=="2" (
+        for /f "delims=" %%V in ('call ".venv\Scripts\python.exe" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')" 2^>nul') do set "VENV_PY_VER=%%V"
+        if defined BEST_PY_VER if defined VENV_PY_VER (
+            ".venv\Scripts\python.exe" -c "import sys; b=tuple(map(int, '!BEST_PY_VER!'.split('.'))); sys.exit(0 if b > sys.version_info[:3] else 1)" 2>nul
+            if not errorlevel 1 (
+                echo [HFWToolkit] Note: Local .venv uses Python !VENV_PY_VER!, while Python !BEST_PY_VER! is installed on your system.
+                echo              Run "Setup_And_Doctor.bat --upgrade-python" anytime to upgrade .venv cleanly.
+            )
+        )
+    )
+    goto :eof
+)
+
+echo.
+echo [HFWToolkit] Local Python environment ^(.venv^) is missing packages or needs repair.
+echo              Repairing dependencies automatically ^(no manual pip needed^)...
+set "VENV_PY_OK=0"
+for %%Z in (".venv\Scripts\python.exe") do if %%~zZ GEQ 1024 (
+    ".venv\Scripts\python.exe" -c "import sys; assert sys.version_info[0]==3 and sys.version_info[1] in range(11,99)" >nul 2>&1
+    if not errorlevel 1 set "VENV_PY_OK=1"
+)
+if "!VENV_PY_OK!"=="1" (
+    call :INSTALL_DEPS
+    call :CHECK_VENV_HEALTH
+    if "!VENV_OK!"=="1" (
+        echo [HFWToolkit] Local environment ^(.venv^) repaired successfully.
+        set "VENV_READY=1"
+        goto :eof
+    )
+)
+
+if defined BEST_PY (
+    echo.
+    echo [HFWToolkit] Rebuilding broken .venv from scratch using Python !BEST_PY_VER! - !BEST_PY!
+    if exist ".venv" rmdir /s /q ".venv"
+    call :CREATE_VENV
+    if errorlevel 1 exit /b 1
+    call :INSTALL_DEPS
+    call :CHECK_VENV_HEALTH
+    if "!VENV_OK!"=="1" (
+        echo [HFWToolkit] Rebuilt local environment ^(.venv^) successfully.
+        set "VENV_READY=1"
+        goto :eof
+    )
+)
+
+call :PRINT_DEP_FAIL_HELP
+exit /b 1
+
+:CREATE_VENV
+echo [HFWToolkit] Creating private Python environment ^(.venv^) with Python !BEST_PY_VER!:
+echo              !BEST_PY!
+call "!BEST_PY!" -m venv .venv
+if errorlevel 1 (
+    echo [ERROR] Failed to create .venv using !BEST_PY!.
+    if exist ".venv" rmdir /s /q ".venv"
+    exit /b 1
+)
+goto :eof
+
+:INSTALL_DEPS
+".venv\Scripts\python.exe" -m pip --version >nul 2>&1
+if errorlevel 1 (
+    echo [HFWToolkit] Bootstrapping pip inside .venv...
+    ".venv\Scripts\python.exe" -m ensurepip --upgrade
+)
+echo [HFWToolkit] Installing HFWToolkit dependencies ^(prebuilt binary wheels^)...
+".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet 2>nul
+".venv\Scripts\python.exe" -m pip install --prefer-binary -e .
+goto :eof
+
+:CHECK_VENV_HEALTH
+set "VENV_OK=0"
+if not exist ".venv\Scripts\python.exe" goto :eof
+for %%Z in (".venv\Scripts\python.exe") do if %%~zZ LSS 1024 goto :eof
+".venv\Scripts\python.exe" -c "import sys, pathlib, importlib.util; assert sys.version_info[0]==3 and sys.version_info[1] in range(11,99); import numpy, PIL, mmh3, texture2ddecoder, av, fastapi, uvicorn, hfw_toolkit; assert (importlib.util.find_spec('cramjam') or importlib.util.find_spec('lz4')); assert pathlib.Path(hfw_toolkit.__file__).resolve().is_relative_to(pathlib.Path.cwd().resolve())" >nul 2>&1
+if not errorlevel 1 set "VENV_OK=1"
+goto :eof
+
+:PRINT_DEP_FAIL_HELP
+echo.
+echo ========================================================================
+echo  [ERROR] Failed to install HFWToolkit Python dependencies into .venv
+echo ========================================================================
+echo  Note: HFWToolkit uses its own private ".venv" folder inside this
+echo        directory. Installing packages globally ^(e.g. "pip install numpy"^)
+echo        will NOT fix ".venv" - dependencies must install inside ".venv".
+echo.
+echo  Common fixes:
+echo    1. Check your internet connection / firewall / antivirus ^(pip needs
+echo       access to https://pypi.org to download prebuilt packages^).
+echo    2. Install 64-bit Python 3.13 or 3.14 from https://www.python.org/downloads/
+echo       ^(check "Add python.exe to PATH"^), then run:
+echo         Setup_And_Doctor.bat --repair
+echo ========================================================================
+goto :eof
+
 :FIND_NEWEST_PYTHON
 set "BEST_PY="
 set "BEST_PY_VER="
 set "BEST_SCORE=0"
+set "BEST_RANK=0"
+set "BEST_TIER=0"
 
 REM 1. Probe Windows Python Launcher (py.exe: classic + PEP 773 Python Install Manager)
 set "PY_LAUNCHER="
@@ -137,19 +247,21 @@ goto :eof
 set "CAND=%~1"
 if not defined CAND goto :eof
 if not exist "%CAND%" goto :eof
-REM NOTE: Using `call "%CAND%"` avoids cmd.exe's quote-stripping quirk inside `for /f ('"..." ...')`!
-for /f "tokens=1,2,3,4 delims=|" %%A in ('call "%CAND%" -c "import sys; v=sys.version_info; print(f'HFWPY|{v[0]*10000+v[1]*100+v[2]}|{v[0]}.{v[1]}.{v[2]}|{sys.executable}')" 2^>nul') do (
+REM Prefer verified binary-wheel 64-bit Python 3.11-3.15 (tier 2) over untested future 3.16+ (tier 1) and 32-bit; skip <3.11.
+for /f "tokens=1,2,3,4,5,6 delims=|" %%A in ('call "%CAND%" -c "import sys; v=sys.version_info; sc=v[0]*10000+v[1]*100+v[2]; is64=int(sys.maxsize.bit_length() in range(33,129)); tier=2 if (v[0]==3 and v[1] in range(11,16)) else (1 if (v[0]==3 and v[1] in range(16,99)) else 0); rk=(tier*1000000)+(is64*100000)+sc if tier else 0; print(f'HFWPY|{rk}|{sc}|{v[0]}.{v[1]}.{v[2]}|{tier}|{sys.executable}')" 2^>nul') do (
     if "%%A"=="HFWPY" (
-        set "SC=%%B"
-        set "VR=%%C"
-        set "EX=%%D"
+        set "RK=%%B"
+        set "SC=%%C"
+        set "VR=%%D"
+        set "TR=%%E"
+        set "EX=%%F"
         if not defined EX set "EX=!CAND!"
-        if !SC! GEQ 31000 (
-            if !SC! GTR !BEST_SCORE! (
-                set "BEST_SCORE=!SC!"
-                set "BEST_PY=!EX!"
-                set "BEST_PY_VER=!VR!"
-            )
+        if !RK! GTR !BEST_RANK! (
+            set "BEST_RANK=!RK!"
+            set "BEST_SCORE=!SC!"
+            set "BEST_PY=!EX!"
+            set "BEST_PY_VER=!VR!"
+            set "BEST_TIER=!TR!"
         )
     )
 )

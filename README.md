@@ -1,26 +1,34 @@
-# HFWToolkit — Horizon Forbidden West Asset Assembler, Shader Studio & Audio Extractor
+# HFWToolkit
 
-An automated, read-only extraction and research toolkit for **Horizon Forbidden West Complete Edition (PC)** (`Decima Engine`).
+A read-only asset extraction and research toolkit for **Horizon Forbidden West Complete Edition (PC)** (`Decima Engine`), built for **Blender 4.2+ / 5.x** and **Unreal Engine 5**.
 
-- **Rigged Machine Assembler & Live Shader Controls (Blender 4.2+ / 5.x & Unreal Engine 5):** One-command extraction of complete machine rigs (`Skeleton` + `PhysicsSkeleton` + `ModelHelpers`), skinned bodies, bone-parented destructible armor plates, child turrets/weapons, authentic per-variant muscle & eye color profiles (**Standard Amber**, **Apex Purple**, **Corrupted Red**, **Overridden Cyan**), Cycles/Eevee-safe glowing optical muscles (exact DXIL `Mask_Alpha * 40`), animated wet elemental liquid sacs & translucent glass canisters, Slaughterspine plasma charge-up shaders, and unified live shader controls (`HFW_MachineShaderControl` in Blender + `MPC_HFW_MachineControl` in UE5).
-- **Full HFW Character & Outfit Assembler (Blender & UE5):** Import **Aloy** (all 35 Base + Burning Shores DLC outfits, headgear toggle, cinematic face & eyes, braided `HairResource` cards), all main story **Companions** (`Erend`, `Seyka`, `Kotallo`, `Zo`, `Alva`, `Beta`, `Varl`, `Sylens`, `Tilda`, `Regalla`, `Walter Londra`, `GAIA`, etc.), and **1,100+ Modular Tribal NPCs** + **211 swappable heads** — via a **Natural-Language Prompt Resolver** (`"Aloy Carja Blazon no headgear"`, `"Seyka"`, `"Tenakth female warrior"`) or structured browser, automatically assembling body, outfit, head, hair, Guerrilla's 8-layer `MSK.RGB` leather/metal/cloth shaders, and **ONE unified poseable humanoid Armature**.
-- **Guerrilla Developer-Directory Asset Catalog (`1,454+` Assets):** Browse and export Weapons (`146`), Wildlife/Animals (`44`), Building Blocks/Ruins (`453`), Eco Trees/Foliage (`135`), Landscape (`60`), and Props (`12`) organized in Guerrilla's original `work:Models/...` & `DLC/models/...` folder structure for both Blender and Unreal Engine 5 (`SM_` StaticMesh or `SK_` SkeletalMesh).
-- **Material & DXIL Shader Deep-Dive Studio (Web UI):** Interactive local web app explaining HFW's packed multi-channel `TextureSet`s, micro-detail texture arrays, SM 6.6 DXIL shader instructions, visual Decima & Unreal Engine 5 node graphs, and side-by-side Material Diffs.
-- **Music, SFX & Voicelines Audio Extractor:** Native in-process Sony **ATRAC9** & PCM decoder (via bundled PyAV — no external FFmpeg/vgmstream needed) with live in-browser audio playback, beat-synced full-song mixdowns of multi-stem interactive cues, spoken dialogue subtitles (`voicelines_transcript.csv`), and an option to **preserve Guerrilla's reconstructed developer directory tree** or export flat.
+Reads directly from your local HFW installation (no game injectors or external RTTI dumps required) and auto-detects Steam/Epic install paths and Blender.
 
+## DISCLAIMER
+
+HFW Toolkit is a project entirely managed by me who is using AI to program the entire tool, which is not a great programmer at times to say the least. So more than likely you WILL run into a bug later down the line or right as you boot up the tool. Please report any issues or bugs you face to the github repo's issues section and I'll try to fix them when I get the time. As since it's just me working on this, many of the bugs will slip under my radar and only can really be picked up from people using the tool so report as many as you can so I can hopefully make this tool a bug free experince down the line. 
+
+Hope you enjoy using the tool!
+- JP
 ---
 
-## Highlights
+## Core Features
 
-- **Zero External Dumps or Injectors:** Reads directly from your Horizon Forbidden West installation (`LocalCacheWinGame\package\*.core(.stream)` — strictly read-only) and statically extracts all 12,173+ Decima RTTI type descriptors directly from `HorizonForbiddenWest.exe` on disk in ~0.12s (with a bundled compressed fallback schema for archive-only setups).
-- **Zero-Config Path Auto-Detection:** Automatically locates your HFW install via Steam Registry (AppID `2420110`), Steam `libraryfolders.vdf` across drives `C:`–`Z:`, Epic Games Launcher manifests, and common install folders, plus Blender 4.2+ / 5.x.
-- **Native Game-Packed Textures by Default:** Exports full-resolution native packed textures (`CLR_OP`, `NRM`, `MSK_RGH_RFL`, `AO`, `LGT`) by default, with an optional `--unpack-textures` flag for individual semantic PNG maps.
-- **Blender N-Panel Add-on (v0.4.0):** Built-in one-click installer (`hfw-toolkit install-blender-addon`) adds an **HFW Toolkit** sidebar panel in Blender 3D View with **Machines / Characters / Asset Catalog** tabs, a natural-language character prompt importer, and **Live Machine Shader Controls** (Muscle & Eye color presets/pickers, Alert blend, Liquid color override, Plasma Charge, and Animation Speed).
-- **Unreal Engine 5 Ready:** Exports rigged `.fbx`, textures, and automated UE5 Python importers (`ue5_import_machine.py`, `ue5_import_character.py`, `ue5_import_asset.py`) recreating HFW's animated machine shaders (`MPC_HFW_MachineControl`, dual-phase FlowMap sacs, translucent glass canisters, DXIL muscles), 8-layer character outfits, and Static/Skeletal assets inside UE5.
-- **Complete Audio Coverage:**
-  - **Music (`1,346` cues / `4,913` stems):** Base Game MainScore, Burning Shores DLC (including the 31-minute `H2DLC-EndCredits` medley), Photomode, Tilda's Music Player, Plainsong Chorus (`AsBeforeWeAre`), and optional `DigitalExtras/OST`.
-  - **SFX (`70,000` waves across `2,348` folders):** Named via `GraphSoundResource → GraphProgramResource` under Machines, Weapons, Quests, UI, and Environment.
-  - **Voicelines (`95,392` lines across `1,935` folders, `590+` speakers):** Paired with speaker names (`Aloy`, `Erend`, `Sylens`, `Zo`, `Varl`, `Kotallo`, `Alva`, etc.), English subtitles, and all installed spoken language packs.
+- **Machines (Base Game & *Burning Shores*):** Export rigged machines (including the Horus/Titan, variants, destructible armor plates, and materials/shaders) to Blender and Unreal Engine 5.
+- **Characters & Outfits:** Assemble Aloy (all Base + DLC outfits), companions, and modular tribal NPCs into a unified rigged model via the browser UI or a text prompt (e.g. `"Aloy Carja Blazon no headgear"`).
+- **In-Game Animations & In-Place Mode:** Decode and export native animations for machines and characters, with an optional **In-Place (No Root Move)** mode (`--strip-root-motion`) that removes root-bone traversal while keeping body and limb motion intact.
+- **Blender & Unreal Engine 5 Export:**
+  - **Blender:** Exports ready-to-open `.blend` files with packed textures, plus an optional Blender N-Panel add-on (`hfw-toolkit install-blender-addon`).
+  - **Unreal Engine 5:** Export either via the standard UE5 script pipeline (`ue5_import_*.py` + separate animation FBXs) or as a single **All-in-One `.fbx`** (`--combine-anims-fbx`) containing the rig, meshes, embedded PBR textures, and all animations in one file.
+- **Runtime-Generated Control Rigs:** Optionally generates basic IK/FK control rigs at export time (with an embedded Blender Rig UI panel and a UE5 Control Rig asset).
+  > **Note:** These rigs are generated procedurally at runtime as a quick starting point for posing and previews. They work out of the box, but they are **not** studio-grade and do not replace manually rigging, refining constraints, and building custom controls by hand.
+
+## Extra Features
+
+- **General Asset Browser:** Browse and export weapons, wildlife, foliage, props, and environment assets using Guerrilla's original developer folder layout.
+- **Local Web Studio & Shader Viewer:** Interactive web UI (`http://127.0.0.1:8420`) for exporting machines/characters/assets, inspecting packed textures & DXIL shaders, and previewing audio.
+- **Audio Extractor (Music, SFX & Voicelines):** Native in-process Sony ATRAC9/PCM decoding to `wav`, `flac`, `mp3`, `ogg`, or raw `at9`, including multi-stem song mixdowns and dialogue subtitle CSVs.
+- **Built-In Updater:** Opt-in GitHub updates via `hfw-toolkit update --apply`, `Launch_HFW_Studio.bat --update`, or the Web Studio update banner.
 
 ---
 
@@ -28,123 +36,72 @@ An automated, read-only extraction and research toolkit for **Horizon Forbidden 
 
 - **OS:** Windows 10/11 (64-bit)
 - **Game:** A legally purchased PC installation of **Horizon Forbidden West Complete Edition**
-- **Python:** Python 3.11+ on `PATH`
+- **Python:** Python **3.11 – 3.15 (64-bit)** (uses 100% prebuilt binary wheels — **no Microsoft C++ Build Tools required**)
 - **Optional:**
-  - **Blender 4.2+ / 5.x** (for `.blend` & rigged `.fbx` builds and the N-Panel add-on)
-  - **Windows 10/11 SDK** or `dxcompiler.dll` placed in `bin/` (for SM 6.6 DXIL shader disassembly in the Shader Deep-Dive Studio — see [`bin/README.md`](bin/README.md))
+  - **Blender 4.2+ / 5.x** (required for `.blend` / `.fbx` builds and the Blender add-on)
+  - **`dxcompiler.dll`** in `bin/` (optional, for DXIL shader disassembly — see [`bin/README.md`](bin/README.md))
 
 ---
 
-## Quick Start (Windows)
+## Setup & Quick Start (Windows)
 
-### Option A: Double-Click Launchers (Easiest)
+### Option A: Double-Click Launchers (Recommended)
 1. Clone or download this repository.
-2. Double-click **`Setup_And_Doctor.bat`** once — creates `.venv`, installs dependencies, auto-detects your HFW & Blender paths, builds the SQLite catalog, and installs the Blender N-Panel add-on.
-3. Double-click **`Launch_HFW_Studio.bat`** to open the **Material, Shader & Audio Web Studio** at `http://127.0.0.1:8420`.
+2. Double-click **`Setup_And_Doctor.bat`** once. It finds your 64-bit Python 3.11–3.15 installation, creates a private `.venv` folder inside this directory, installs all dependencies, locates your HFW & Blender paths, builds the asset index, and installs the Blender add-on.
+3. Double-click **`Launch_HFW_Studio.bat`** to start the Web Studio at `http://127.0.0.1:8420`.
+
+> **Python / `.venv` Note:** HFWToolkit runs inside its own private `.venv` folder so it doesn't clutter your system Python. Both `.bat` launchers automatically check `.venv` on startup and repair missing packages if anything is broken or the folder was moved. Pass `--repair` (e.g. `Setup_And_Doctor.bat --repair`) to rebuild `.venv` cleanly from scratch, or `--update` on `Launch_HFW_Studio.bat` to pull the latest changes first.
 
 ### Option B: Command Line (`hfw-toolkit`)
 
 ```powershell
-# Clone & install in a virtual environment
-git clone <your-repo-url> HFWToolkit
+git clone https://github.com/JP111555/HFWToolkit.git
 cd HFWToolkit
 python -m venv .venv
 .\.venv\Scripts\activate
-pip install -e .
+pip install --prefer-binary -e .
 
-# 1. Verify paths, HFW patch version, RTTI schema & audio codec status
+# Verify installation & auto-configure HFW + Blender paths (or pass --game-dir explicitly)
+hfw-toolkit setup
 hfw-toolkit doctor
 
-# 2. One-step setup (auto-detects Steam/Epic HFW install, or pass --game-dir explicitly)
-hfw-toolkit setup
-# Custom path example:
-# hfw-toolkit setup --game-dir "D:\SteamLibrary\steamapps\common\Horizon Forbidden West Complete Edition"
-
-# 3. Launch the interactive Web Studio (Machines, Material/Shader Lab & Audio/Music Player)
+# Launch the Web Studio
 hfw-toolkit web
 ```
 
-### Exporting Machines to Blender & Unreal Engine 5
+---
+
+## Common CLI Commands
 
 ```powershell
-# List all indexed machines
+# Machines (Blender & UE5)
 hfw-toolkit machines
+hfw-toolkit export-blend --machine Slaughterspine
+hfw-toolkit export-blend --machine Horus
+hfw-toolkit export-ue5 --machine Clawstrider --animations all --combine-anims-fbx --strip-root-motion
 
-# Export ready-to-pose .blend files (native packed textures by default; add --unpack-textures for split maps)
-hfw-toolkit export-blend --machine Slaughterspine --out exports/Slaughterspine.blend
-hfw-toolkit export-blend --machine Clawstrider --variant 1 --out exports/Clawstrider_Acid.blend
-hfw-toolkit export-blend --machine Bellowback --variant 1 --out exports/Bellowback_Fire.blend
-hfw-toolkit export-blend --machine "Redeye Watcher" --out exports/Redeye_Watcher.blend
+# Animations
+hfw-toolkit animations list --machine Clawstrider --category combat
+hfw-toolkit animations export-pack --machine Clawstrider --animations all --strip-root-motion
 
-# Export rigged SkeletalMesh FBX + textures + UE5 animated shader builder script
-hfw-toolkit export-ue5 --machine Slaughterspine --out exports/Slaughterspine_UE5
-```
-
-### Exporting Characters, Outfits & Unified Rigs (Natural-Language Prompt or Browser)
-
-```powershell
-# Resolve a natural-language prompt to preview match & options
-hfw-toolkit characters resolve "Aloy Carja Blazon no headgear"
-
-# Export ready-to-pose Blender .blend (unified Body + Outfit + Face + Braided Hair rig!)
-hfw-toolkit characters export-blend --prompt "Aloy"
-hfw-toolkit characters export-blend --prompt "Aloy Carja Blazon no headgear"
-hfw-toolkit characters export-blend --prompt "Seyka"
-hfw-toolkit characters export-blend --prompt "Erend"
-hfw-toolkit characters export-blend --prompt "Tenakth female warrior"
-
-# Export rigged SkeletalMesh FBX + textures + ue5_import_character.py for Unreal Engine 5
-hfw-toolkit characters export-ue5 --prompt "Aloy Quen Commander"
-
-# Browse all 35 Aloy outfits or list characters by tribe/kind
+# Characters & Outfits
 hfw-toolkit characters outfits --char aloy
-hfw-toolkit characters list --kind companion
-```
+hfw-toolkit characters export-blend --prompt "Aloy Carja Blazon no headgear"
+hfw-toolkit characters export-ue5 --prompt "Seyka" --animations category:movement --combine-anims-fbx --strip-root-motion
 
-### Browsing & Exporting General Assets (Guerrilla Developer Directory Catalog)
-
-```powershell
-# Walk Guerrilla's original work:Models/... & DLC/models/... folder hierarchy
-hfw-toolkit assets tree
+# General Assets
 hfw-toolkit assets tree models/weapons
-hfw-toolkit assets tree models/Eco_Assets_HRZ2
-
-# Search across all 1,454 indexed developer-directory assets
-hfw-toolkit assets list --category weapons -q Bow
-hfw-toolkit assets list --category animals
-hfw-toolkit assets list --category building_blocks -q ruins
-
-# Export any asset to Blender or Unreal Engine 5 (preserves Guerrilla folder layout under exports/Assets/)
 hfw-toolkit assets export-blend --asset DLC/models/weapons/Bow_Heavy_Quen_SE
-hfw-toolkit assets export-blend --asset models/eco_assets_hrz2/trees/ponderosa_pine
-hfw-toolkit assets export-ue5   --asset DLC/models/weapons/Bow_Heavy_Quen_SE
-```
 
-### Extracting Music, SFX & Voicelines
-
-By default, `audio extract` **preserves Guerrilla's reconstructed developer folder hierarchy** (`Music/...`, `SFX/Robots/<Machine>/<SoundName>/...`, `Voicelines/<lang>/<Quest>/<Scene>/<Speaker>/...`). Pass `--flat` to output into a single flat folder. Supported formats: `wav` (16-bit lossless), `flac`, `mp3` (320k), `ogg` (Opus), and `at9` (raw game ATRAC9).
-
-```powershell
-# Inspect audio catalog counts & installed spoken languages
+# Audio (Music, SFX, Voicelines)
 hfw-toolkit audio stats
-
-# Search songs, SFX folders, or voicelines
-hfw-toolkit audio list --category music -q plasmaspine
-hfw-toolkit audio list --category sfx -q slaughterspine
-
-# Extract ALL in-game music (full beat-synced song mixes + individual stems)
-hfw-toolkit audio extract --category music --format flac --out exports/Audio/AllMusic
-# Or 1 combined mixed song per cue (no individual stems):
-hfw-toolkit audio extract --category music --no-stems --format mp3 --out exports/Audio/AllSongs_MP3
-
-# Extract a specific machine's SFX
+hfw-toolkit audio extract --category music --no-stems --format mp3 --out exports/Audio/Music
 hfw-toolkit audio extract --category sfx --query slaughterspine --format wav --out exports/Audio/SlaughterspineSFX
-
-# Extract character voicelines with automatic transcript CSV (group by quest or speaker)
 hfw-toolkit audio extract --category voicelines --query MQ18 --speaker Aloy --lang en --format wav --out exports/Audio/Aloy_MQ18
 
-# Optional: deep-index all ~168k SFX sound graph names & spoken dialogue subtitles into SQLite
-hfw-toolkit audio index --deep
+# Updates
+hfw-toolkit update --check
+hfw-toolkit update --apply
 ```
 
 ---
