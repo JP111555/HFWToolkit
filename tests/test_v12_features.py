@@ -651,14 +651,16 @@ def test_ue5_combined_anim_fbx_and_strip_root_motion(tmp_path: Path):
     from hfw_toolkit.shaders.unreal_export import generate_ue5_machine_script
     from hfw_toolkit.web.app import ExportBlendRequest, ExportCharacterRequest
 
-    # 1. Root bone detector: rootBone/parentless root = True; hipsBone/pelvis/child bones = False
+    # 1. Root bone detector: rootBone/parentless root = True; hipsBone/pelvis/helper/child bones = False
     assert is_root_motion_bone("rootBone", -1) is True
     assert is_root_motion_bone("Root", -1) is True
+    assert is_root_motion_bone("root_helper", -1) is False
     assert is_root_motion_bone("hipsBone", 1) is False
     assert is_root_motion_bone("hipsBone", -1) is False
     assert is_root_motion_bone("C_spine_sjnt_1", 2) is False
 
-    # 2. Synthetic animation remap: strip_root_motion=True locks rootBone translation to (0,0,0) while keeping root rotation & hips motion!
+    # 2. Synthetic animation remap: strip_root_motion=True strips horizontal (X/Y) root translation while
+    #    preserving vertical (Z) jump/pounce height, root rotation, and hips motion!
     eye = np.eye(4, dtype=np.float64)
     hips_w = np.eye(4, dtype=np.float64)
     hips_w[2, 3] = 1.2
@@ -707,13 +709,40 @@ def test_ue5_combined_anim_fbx_and_strip_root_motion(tmp_path: Path):
     root_i = stripped["joint_names"].index("rootBone")
     hips_i = stripped["joint_names"].index("hipsBone")
     assert float(np.max(np.abs(keep["loc"][:, root_i, :]))) > 15.0
-    assert float(np.max(np.abs(stripped["loc"][:, root_i, :]))) == 0.0
+    # Horizontal X/Y stripped to 0.0; vertical Z jump (+3.0m) MUST remain preserved!
+    assert float(np.max(np.abs(stripped["loc"][:, root_i, :2]))) == 0.0
+    assert np.allclose(stripped["loc"][:, root_i, 2], keep["loc"][:, root_i, 2], atol=1e-5)
+    assert float(np.max(stripped["loc"][:, root_i, 2])) > 2.95
     assert bool(stripped["has_loc"][root_i]) is True
-    assert stripped["locomotion_delta_t"] == [0.0, 0.0, 0.0]
+    assert stripped["locomotion_delta_t"] == [0.0, 0.0, 3.0]
     # Root rotation & hipsBone vertical bounce MUST remain intact!
     assert np.allclose(stripped["rot_wxyz"][:, root_i, :], keep["rot_wxyz"][:, root_i, :], atol=1e-5)
     assert np.allclose(stripped["loc"][:, hips_i, :], keep["loc"][:, hips_i, :], atol=1e-5)
     assert float(np.max(np.abs(stripped["loc"][:, hips_i, 2]))) > 0.30
+
+    # 2b. Verify armature-space XY strip + Z preservation on a 90°-X rotated rootBone!
+    rot_x90 = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    skel_rot = SkeletonData(
+        object_id="1:1",
+        joints=[
+            JointInfo(index=0, name="rootBone", parent_index=-1, uuid="u0", local_matrix=rot_x90.copy(), world_matrix=rot_x90.copy()),
+            JointInfo(index=1, name="groundBone", parent_index=0, uuid="u1", local_matrix=eye.copy(), world_matrix=rot_x90.copy()),
+            JointInfo(index=2, name="hipsBone", parent_index=1, uuid="u2", local_matrix=hips_w.copy(), world_matrix=rot_x90 @ hips_w),
+        ],
+        helpers=[],
+    )
+    stripped_rot = remap_animation_to_blender_basis(dec, skel_rot, strip_root_motion=True)
+    r_arm = stripped_rot["loc"][:, stripped_rot["joint_names"].index("rootBone"), :].astype(np.float64) @ rot_x90[:3, :3].T
+    assert float(np.max(np.abs(r_arm[:, :2]))) < 1e-5
+    assert abs(float(np.max(r_arm[:, 2])) - 3.0) < 1e-4
 
     # 3. UE5 script generation + Web API Pydantic schemas + Web UI HTML/JS wiring
     ue_script = generate_ue5_machine_script(
@@ -809,6 +838,7 @@ assert len(packed_imgs) >= 15, f"Expected embedded textures inside All-in-One FB
 assert len(acts) == 3, f"Expected 3 takes in All-in-One FBX, got {{len(acts)}}: {{[a.name for a in acts]}}"
 arm = arms[0]
 hips_max_any = 0.0
+jump_z_max = 0.0
 for act in acts:
     ad = arm.animation_data_create()
     ad.action = act
@@ -820,14 +850,17 @@ for act in acts:
     for fr in list(range(f0, f1 + 1, step)) + [f1]:
         bpy.context.scene.frame_set(fr)
         if "rootBone" in arm.pose.bones:
-            tlen = arm.pose.bones["rootBone"].matrix.to_translation().length
-            assert tlen < 1e-4, f"rootBone moved {{tlen}}m in {{act.name}} frame {{fr}}"
+            rt = arm.pose.bones["rootBone"].matrix.to_translation()
+            xy_len = (rt.x * rt.x + rt.y * rt.y) ** 0.5
+            assert xy_len < 1e-4, f"rootBone moved horizontally {{xy_len}}m in {{act.name}} frame {{fr}}"
+            jump_z_max = max(jump_z_max, float(rt.z))
         if "hipsBone" in arm.pose.bones:
             hips_pts.append(arm.pose.bones["hipsBone"].matrix.to_translation().copy())
     if len(hips_pts) >= 2:
         hips_max_any = max(hips_max_any, max((p - hips_pts[0]).length for p in hips_pts))
 assert hips_max_any > 0.25, f"hipsBone should still animate dynamically in-place, got {{hips_max_any}}m"
-print("UE5_ALL_IN_ONE_INPLACE_OK", len(acts), len(packed_imgs))
+assert jump_z_max > 1.8, f"Jump_Leap 1587:1006 should preserve ~2.0m vertical Z root height, got {{jump_z_max}}m"
+print("UE5_ALL_IN_ONE_INPLACE_OK", len(acts), len(packed_imgs), round(jump_z_max, 3))
 """,
             encoding="utf-8",
         )
@@ -1069,6 +1102,465 @@ def test_horus_animations_reorigin_variants_and_vectorized_remap():
     finally:
         cat.close()
         game.close()
+
+
+def test_root_motion_bind_pose_jaws_and_vertical_z(tmp_path: Path):
+    """Regression test for the 3 animation/root-motion fixes:
+    1. `resolve_machine_variant_skeleton(extract_skel=True)` resolves full 4-tier bind pose on `HasBindPose=False`
+       machines (Behemoth, Shell-Walker, Longleg) so `export-pack` never explodes models into detached parts.
+    2. Clawstrider showcase selects active combat clips (not BreakFree_Struggle), jaw animations animate dynamically,
+       `overwrite_existing=True` refreshes stale Actions on toggle, and unkeyed bones reset cleanly between Actions.
+    3. `strip_root_motion=True` strips ONLY horizontal X/Y root displacement while preserving vertical Z jumps/pounces.
+    """
+    import subprocess
+    import numpy as np
+
+    cfg = ToolkitConfig.load()
+    if not (cfg.streaming_graph_path.is_file() and cfg.index_db_path.is_file() and cfg.blender_exe.is_file()):
+        return
+
+    from hfw_toolkit.blender import build_blend_headless
+    from hfw_toolkit.decima import AssetCatalog, HFWGame
+    from hfw_toolkit.extract import (
+        assemble_machine,
+        discover_entity_animations,
+        export_animation_pack,
+        resolve_machine_entity_id,
+        resolve_machine_variant_skeleton,
+    )
+    from hfw_toolkit.extract.animations import select_diverse_animations
+
+    game = HFWGame(cfg)
+    cat = AssetCatalog(cfg.index_db_path)
+    try:
+        # 1. Exact bind-pose parity on HasBindPose=False machines (Behemoth, Shell-Walker, Longleg)
+        for mname in ("Behemoth", "Shell-Walker", "Longleg"):
+            oid, code, disp = resolve_machine_entity_id(game, cat, mname)
+            v_oid, _sid, fast_skel = resolve_machine_variant_skeleton(game, oid, variant_index=0, extract_skel=True)
+            asm = assemble_machine(
+                game, oid, codename=code, display_name=disp, variant_index=0, lod_index=2, include_broken_states=False
+            )
+            assert fast_skel is not None and len(asm.skeleton.joints) >= len(fast_skel.joints)
+            # Original SMR.Skeleton indices 0..N-1 must stay 1:1 (extra mesh_skel deformer joints append at N..)
+            n_base = len(fast_skel.joints)
+            assert [j.name for j in asm.skeleton.joints[:n_base]] == [j.name for j in fast_skel.joints]
+            max_diff = max(
+                float(np.max(np.abs(fj.world_matrix - aj.world_matrix)))
+                for fj, aj in zip(fast_skel.joints, asm.skeleton.joints[:n_base])
+            )
+            assert max_diff < 1e-4, f"{mname}: fast_skel world_matrix drifted {max_diff} from assemble_machine"
+
+        # 2. Clawstrider showcase picks real offensive combat clip (not BreakFree_Struggle)
+        cw_oid, cw_code, cw_disp = resolve_machine_entity_id(game, cat, "Clawstrider")
+        cw_v_oid, cw_sid, cw_skel = resolve_machine_variant_skeleton(game, cw_oid, variant_index=0, extract_skel=True)
+        cw_clips = discover_entity_animations(
+            game, entity_group_id=cw_v_oid.group_id, asset_kind="machine", target_skeleton_id=cw_sid or None, limit=None
+        )
+        showcase5 = select_diverse_animations(cw_clips, 5)
+        combat_picks = [c.name for c in showcase5 if c.category == "combat"]
+        assert combat_picks and "BreakFree" not in combat_picks[0], f"Unexpected combat showcase pick: {combat_picks}"
+
+        # 3. End-to-end Blender 5.3 test on Behemoth (HasBindPose=False export-pack + overwrite toggle)
+        #    and Clawstrider (jaws animate in Scream_Roar, reset cleanly in Idle_Stance, Jump_Leap keeps +2m Z!)
+        bh_oid, bh_code, bh_disp = resolve_machine_entity_id(game, cat, "Behemoth")
+        bh_asm = assemble_machine(
+            game, bh_oid, codename=bh_code, display_name=bh_disp, variant_index=0, lod_index=2, include_broken_states=False
+        )
+        bh_bundle = tmp_path / "behemoth_bundle"
+        export_assembly_bundle(game, bh_asm, bh_bundle, max_texture_size=64, animations=None)
+        bh_blend = tmp_path / "behemoth.blend"
+        build_blend_headless(bh_bundle, bh_blend, config=cfg, build_control_rig=True)
+
+        bh_v_oid, _bh_sid, bh_fast_skel = resolve_machine_variant_skeleton(game, bh_oid, variant_index=0, extract_skel=True)
+        bh_pack_raw = tmp_path / "behemoth_pack_raw"
+        bh_pack_ip = tmp_path / "behemoth_pack_ip"
+        export_animation_pack(
+            game, bh_fast_skel, bh_pack_raw, entity_group_id=bh_v_oid.group_id,
+            asset_kind="machine", animations_spec="3", strip_root_motion=False,
+        )
+        export_animation_pack(
+            game, bh_fast_skel, bh_pack_ip, entity_group_id=bh_v_oid.group_id,
+            asset_kind="machine", animations_spec="3", strip_root_motion=True,
+        )
+
+        cw_asm = assemble_machine(
+            game, cw_oid, codename=cw_code, display_name=cw_disp, variant_index=0, lod_index=2, include_broken_states=False
+        )
+        cw_bundle = tmp_path / "claw_bundle"
+        export_assembly_bundle(game, cw_asm, cw_bundle, max_texture_size=64, animations=None)
+        cw_blend = tmp_path / "claw.blend"
+        build_blend_headless(cw_bundle, cw_blend, config=cfg, build_control_rig=True)
+
+        cw_pack = tmp_path / "claw_pack_ip"
+        export_animation_pack(
+            game, cw_skel, cw_pack, entity_group_id=cw_v_oid.group_id,
+            asset_kind="machine", animations_spec="1587:1212,1587:1070,1587:1006", strip_root_motion=True,
+        )
+
+        root_dir = Path(__file__).resolve().parent.parent
+        cr_py = root_dir / "hfw_toolkit" / "blender" / "control_rig.py"
+        verify_py = tmp_path / "verify_all3.py"
+        verify_py.write_text(
+            f"""
+import importlib.util, math
+import bpy
+from mathutils import Vector
+
+spec = importlib.util.spec_from_file_location("cr_mod", r"{cr_py}")
+cr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cr)
+
+# --- A. Behemoth export-pack integrity + overwrite_existing refresh ---
+bpy.ops.wm.open_mainfile(filepath=r"{bh_blend}")
+arm = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+bpy.context.scene.frame_set(1)
+rest_radii = [
+    (arm.pose.bones[b.name].matrix.to_translation() - arm.pose.bones["hipsBone"].matrix.to_translation()).length
+    for b in arm.data.bones
+    if not b.name.startswith(("CTRL_", "MCH_", "ORG_")) and b.name not in ("rootBone", "groundBone")
+] if "hipsBone" in arm.pose.bones else []
+rest_max_r = max(rest_radii) if rest_radii else 6.0
+
+# Import raw pack, then overwrite with in-place pack!
+acts_raw = cr.import_animations_into_armature(arm, r"{bh_pack_raw}", activate_first=True, overwrite_existing=True)
+assert len(acts_raw) == 3
+acts_ip = cr.import_animations_into_armature(arm, r"{bh_pack_ip}", activate_first=True, overwrite_existing=True)
+assert len(acts_ip) == 3
+assert all(bool(a.get("hfw_strip_root_motion")) for a in acts_ip), "overwrite_existing failed to refresh Actions"
+
+# Verify zero exploded bones (no bone flies > 2.2x rest radius away from hipsBone)
+for act in acts_ip:
+    cr.assign_action_to_armature(arm, act)
+    f0, f1 = int(round(act.frame_range[0])), int(round(act.frame_range[1]))
+    for fr in (f0, (f0 + f1) // 2, f1):
+        bpy.context.scene.frame_set(fr)
+        if "rootBone" in arm.pose.bones:
+            rt = arm.pose.bones["rootBone"].matrix.to_translation()
+            assert math.hypot(rt.x, rt.y) < 1e-4, f"Behemoth rootBone XY drifted {{rt}} in {{act.name}}"
+        if "hipsBone" in arm.pose.bones:
+            hp = arm.pose.bones["hipsBone"].matrix.to_translation()
+            max_r = max(
+                (arm.pose.bones[b.name].matrix.to_translation() - hp).length
+                for b in arm.data.bones
+                if not b.name.startswith(("CTRL_", "MCH_", "ORG_")) and b.name not in ("rootBone", "groundBone")
+            )
+            assert max_r < rest_max_r * 2.2, f"Behemoth exploded! max bone radius={{max_r:.2f}}m vs rest={{rest_max_r:.2f}}m"
+
+# --- B. Clawstrider jaws (Scream_Roar opens, Idle_Stance resets cleanly) + Jump_Leap preserves +2m Z ---
+bpy.ops.wm.open_mainfile(filepath=r"{cw_blend}")
+carm = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+cacts = cr.import_animations_into_armature(carm, r"{cw_pack}", activate_first=True, overwrite_existing=True)
+by_id = {{str(a.get("hfw_anim_id", "")): a for a in cacts}}
+assert "1587:1212" in by_id and "1587:1070" in by_id and "1587:1006" in by_id
+
+# Check Scream_Roar opens L_jaw_sjnt_0 dynamically (>= 30 deg)
+cr.assign_action_to_armature(carm, by_id["1587:1212"])
+max_jaw_deg = 0.0
+f0, f1 = int(round(by_id["1587:1212"].frame_range[0])), int(round(by_id["1587:1212"].frame_range[1]))
+for fr in range(f0, f1 + 1, 2):
+    bpy.context.scene.frame_set(fr)
+    ang = math.degrees(carm.pose.bones["L_jaw_sjnt_0"].matrix_basis.to_quaternion().angle)
+    max_jaw_deg = max(max_jaw_deg, ang)
+assert max_jaw_deg >= 30.0, f"Expected Clawstrider jaw opening >= 30 deg in Scream_Roar, got {{max_jaw_deg:.1f}}"
+
+# Switch to Idle_Stance (which has NO Decima jaw track) -> frame-1 rest padding MUST reset jaw to ~0 deg!
+bpy.context.scene.frame_set(17)  # peak roar frame first
+cr.assign_action_to_armature(carm, by_id["1587:1070"])
+bpy.context.scene.frame_set(5)
+idle_jaw_deg = math.degrees(carm.pose.bones["L_jaw_sjnt_0"].matrix_basis.to_quaternion().angle)
+assert idle_jaw_deg < 0.5, f"Stale jaw pose bled into Idle_Stance: {{idle_jaw_deg:.2f}} deg"
+
+# Check Jump_Leap 1587:1006 keeps vertical Z (~2.0m) while locking horizontal XY to 0!
+cr.assign_action_to_armature(carm, by_id["1587:1006"])
+f0, f1 = int(round(by_id["1587:1006"].frame_range[0])), int(round(by_id["1587:1006"].frame_range[1]))
+max_z = 0.0
+for fr in range(f0, f1 + 1):
+    bpy.context.scene.frame_set(fr)
+    rt = carm.pose.bones["rootBone"].matrix.to_translation()
+    assert math.hypot(rt.x, rt.y) < 1e-4, f"Clawstrider Jump_Leap XY drifted {{rt}}"
+    max_z = max(max_z, float(rt.z))
+assert max_z > 1.85, f"Clawstrider Jump_Leap vertical Z lost! max_z={{max_z:.3f}}m"
+print("ALL3_REGRESSION_OK", round(max_jaw_deg, 1), round(idle_jaw_deg, 3), round(max_z, 3))
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(cfg.blender_exe), "--background", "--factory-startup", "--python", str(verify_py)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res.returncode == 0 and "ALL3_REGRESSION_OK " in res.stdout, f"{res.stdout}\n{res.stderr}"
+    finally:
+        cat.close()
+        game.close()
+
+
+def test_shellwalker_cargo_crate_and_skin_weights_rigging(tmp_path: Path):
+    """Verify Shell-Walker cargo crate assembly, skin-weight/helper integrity, procedural twin parenting, and Control Rig limb coverage."""
+    import subprocess
+    import numpy as np
+
+    cfg = ToolkitConfig.load()
+    if not cfg.streaming_graph_path.is_file():
+        pytest.skip("HFW game data not available")
+
+    from hfw_toolkit.blender import build_blend_headless
+    from hfw_toolkit.blender.bundle import export_assembly_bundle
+    from hfw_toolkit.blender.control_rig import analyze_rig_chains
+    from hfw_toolkit.decima import AssetCatalog, HFWGame
+    from hfw_toolkit.extract import assemble_machine, resolve_machine_entity_id
+
+    game = HFWGame(cfg)
+    cat = AssetCatalog(cfg.index_db_path)
+    try:
+        # 1. Shell-Walker Standard (v0) & Apex (v1): hexagonal CargoCrate attached to C_box_0_jnt / Box_Lx_helper
+        sw_oid, sw_code, sw_disp = resolve_machine_entity_id(game, cat, "Shell-Walker")
+        for v_idx in (0, 1):
+            sw_asm = assemble_machine(
+                game,
+                sw_oid,
+                codename=sw_code,
+                display_name=sw_disp,
+                variant_index=v_idx,
+                lod_index=0,
+                include_broken_states=(v_idx == 0),
+            )
+            intact_crates = [
+                p for p in sw_asm.parts if "cargocrate" in p.name.lower() and p.enabled_by_default
+            ]
+            assert len(intact_crates) >= 1, f"Shell-Walker v{v_idx} missing enabled CargoCrate!"
+            crate = intact_crates[0]
+            crate_verts = sum(len(pr.positions) for pr in crate.mesh.primitives)
+            assert crate_verts >= 10_000, f"Unexpectedly small CargoCrate mesh: {crate_verts} verts"
+            assert crate.parent_joint_name == "C_box_0_jnt"
+            assert crate.helper_name == "Box_Lx_helper"
+            box_j = sw_asm.skeleton.joint_by_name["C_box_0_jnt"]
+            all_v = np.concatenate([pr.positions for pr in crate.mesh.primitives if len(pr.positions)], axis=0)
+            v_world = (crate.world_matrix[:3, :3] @ all_v.T).T + crate.world_matrix[:3, 3]
+            crate_center = v_world.mean(axis=0)
+            assert float(np.linalg.norm(crate_center - box_j.world_matrix[:3, 3])) < 0.25
+            if v_idx == 0:
+                dmg_crates = [
+                    p for p in sw_asm.parts if "cargocrate" in p.name.lower() and not p.enabled_by_default
+                ]
+                assert len(dmg_crates) >= 1, "Shell-Walker missing damaged CargoCrate state"
+
+        # 2. Skin weight, helper deduplication, procedural twin & Control Rig limb-coverage audit
+        audit_targets = [
+            ("Redeye Watcher", 0),
+            ("Burrower", 0),
+            ("Rockbreaker", 0),
+            ("Rockbreaker", 2),
+            ("Snapmaw", 0),
+            ("Longleg", 0),
+            ("Bellowback", 0),
+            ("Bilegut", 0),
+        ]
+        assemblies = {}
+        for mname, lod in audit_targets:
+            oid, code, disp = resolve_machine_entity_id(game, cat, mname)
+            asm = assemble_machine(
+                game, oid, codename=code, display_name=disp, variant_index=0, lod_index=lod, include_broken_states=False
+            )
+            assemblies[(mname, lod)] = asm
+            sk = asm.skeleton
+
+            # Zero duplicate named helpers
+            seen_h: set[str] = set()
+            for h in sk.helpers:
+                if h.name:
+                    assert h.name not in seen_h, f"{mname} duplicate helper {h.name}"
+                    seen_h.add(h.name)
+
+            hips_idx = next(
+                (j.index for j in sk.joints if j.name.lower() in ("hipsbone", "c_hips_sjnt_0", "pelvis")),
+                None,
+            )
+            assert hips_idx is not None
+
+            def _is_desc(ji: int, anc: int) -> bool:
+                cur, seen = ji, set()
+                while 0 <= cur < len(sk.joints) and cur not in seen:
+                    if cur == anc:
+                        return True
+                    seen.add(cur)
+                    cur = sk.joints[cur].parent_index
+                return False
+
+            for p in asm.parts:
+                if not p.is_skinned or not p.enabled_by_default:
+                    continue
+                for pr in p.mesh.primitives:
+                    if len(pr.positions) == 0:
+                        continue
+                    assert pr.bone_indices is not None and pr.bone_weights is not None
+                    bi, bw = pr.bone_indices, pr.bone_weights
+                    assert int(np.sum(bw.sum(axis=1) < 0.01)) == 0, f"{mname} LOD{lod} {p.name} has zero-weight verts"
+                    assert int(np.sum((bi >= len(sk.joints)) & (bw > 1e-5))) == 0, f"{mname} LOD{lod} {p.name} OOB bone"
+                    assert int(np.sum((bi == 0) & (bw > 0.05))) == 0, f"{mname} LOD{lod} {p.name} weighted to rootBone!"
+                    for ji in np.unique(bi[bw > 0.05]):
+                        assert _is_desc(int(ji), hips_idx), (
+                            f"{mname} LOD{lod} {p.name} weighted to non-hips bone {sk.joints[int(ji)].name}"
+                        )
+
+            if lod == 0:
+                by_name = {j.name: j for j in sk.joints}
+                jspecs = [
+                    {
+                        "name": j.name,
+                        "parent_name": sk.joints[j.parent_index].name if 0 <= j.parent_index < len(sk.joints) else None,
+                        "head": j.world_matrix[:3, 3].tolist(),
+                    }
+                    for j in sk.joints
+                ]
+                spec = analyze_rig_chains(jspecs)
+                spine_set = (
+                    set(spec.get("spine") or ())
+                    | set(spec.get("neck") or ())
+                    | {spec.get("hips"), spec.get("chest"), spec.get("root"), spec.get("ground")}
+                )
+                for kind in ("legs", "arms"):
+                    for limb in spec.get(kind) or ():
+                        ik_b = list(limb.get("ik_bones") or ())
+                        if not ik_b:
+                            continue
+                        upper = list(limb.get("upper_bones") or ())
+                        clav = limb.get("clavicle")
+                        used = set(ik_b) | set(upper) | ({clav} if clav else set())
+                        cur_nm = ik_b[0]
+                        while cur_nm and cur_nm in by_name:
+                            j = by_name[cur_nm]
+                            p_nm = sk.joints[j.parent_index].name if 0 <= j.parent_index < len(sk.joints) else None
+                            if p_nm is None or p_nm in spine_set:
+                                break
+                            assert p_nm in used, f"{mname} {limb['name']} skipped upper limb bone {p_nm}!"
+                            cur_nm = p_nm
+
+        # Specific key parent checks
+        rw_sk = assemblies[("Redeye Watcher", 0)].skeleton
+        assert rw_sk.joints[rw_sk.joint_by_name["R_DwlegProc_jnt_0"].parent_index].name == "R_Dwleg_jnt_0"
+        assert rw_sk.joints[rw_sk.joint_by_name["L_DwlegProc_jnt_0"].parent_index].name == "L_Dwleg_jnt_0"
+
+        bb_sk = assemblies[("Bellowback", 0)].skeleton
+        assert bb_sk.joints[bb_sk.joint_by_name["SacSacleJnt0_proc"].parent_index].name == "SacSacleJnt0"
+        assert bb_sk.joints[bb_sk.joint_by_name["SacSacleJnt1_proc"].parent_index].name == "SacSacleJnt1"
+
+        bw_sk = assemblies[("Burrower", 0)].skeleton
+        assert "L_Ear_djnt_0" in bw_sk.joint_by_name and "R_Ear_djnt_0" in bw_sk.joint_by_name
+
+        # 3. End-to-end Blender 5.3 verification (Shell-Walker crate + Burrower + Redeye Watcher IK shin lock)
+        if not cfg.blender_exe.is_file():
+            return
+
+        sw_asm_l2 = assemble_machine(
+            game, sw_oid, codename=sw_code, display_name=sw_disp, variant_index=0, lod_index=2, include_broken_states=False
+        )
+        blends: dict[str, Path] = {}
+        for slug, asm_obj in [
+            ("shell_walker", sw_asm_l2),
+            ("burrower", assemblies[("Burrower", 0)]),
+            ("redeye_watcher", assemblies[("Redeye Watcher", 0)]),
+        ]:
+            bdir = tmp_path / f"b_{slug}"
+            export_assembly_bundle(game, asm_obj, bdir, max_texture_size=64, animations=None)
+            bpath = tmp_path / f"{slug}.blend"
+            build_blend_headless(bdir, bpath, config=cfg, build_control_rig=True)
+            blends[slug] = bpath
+
+        verify_py = tmp_path / "verify_weights_crate.py"
+        verify_py.write_text(
+            f"""
+import bpy, numpy as np
+
+def check_hips_shift(blend_path, expect_crate=False):
+    bpy.ops.wm.open_mainfile(filepath=blend_path)
+    arm = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+    arm["hfw_rig_master"] = 0.0
+    bpy.context.view_layer.update()
+
+    if expect_crate:
+        crates = [o for o in bpy.data.objects if o.type == "MESH" and "cargocrate" in o.name.lower() and not o.hide_viewport]
+        assert len(crates) >= 1, "Shell-Walker blend missing visible CargoCrate object!"
+        assert crates[0].parent_bone == "Box_Lx_helper", f"Unexpected crate parent_bone={{crates[0].parent_bone}}"
+
+    def snap():
+        dg = bpy.context.evaluated_depsgraph_get()
+        out = {{}}
+        for o in bpy.data.objects:
+            if o.type != "MESH" or o.hide_viewport:
+                continue
+            ev = o.evaluated_get(dg)
+            em = ev.to_mesh()
+            if len(em.vertices):
+                co = np.empty(len(em.vertices) * 3, dtype=np.float64)
+                em.vertices.foreach_get("co", co)
+                co = co.reshape(-1, 3)
+                M = np.array(ev.matrix_world, dtype=np.float64)
+                out[o.name] = (M[:3, :3] @ co.T).T + M[:3, 3]
+            ev.to_mesh_clear()
+        return out
+
+    p0 = snap()
+    hips_pb = arm.pose.bones["hipsBone"]
+    R_inv = np.array(hips_pb.bone.matrix_local.to_3x3().inverted(), dtype=np.float64)
+    delta_local = R_inv @ np.array([0.0, 0.0, 1.5], dtype=np.float64)
+    hips_pb.location = tuple(delta_local.tolist())
+    bpy.context.view_layer.update()
+    p1 = snap()
+
+    for name, a0 in p0.items():
+        disp = np.linalg.norm(p1[name] - a0, axis=1)
+        stuck = int(np.sum(disp < 0.20))
+        partial = int(np.sum((disp >= 0.20) & (disp < 1.35)))
+        assert stuck == 0 and partial == 0, f"{{blend_path}} {{name}}: stuck={{stuck}} partial={{partial}}"
+
+check_hips_shift(r"{blends['shell_walker']}", expect_crate=True)
+check_hips_shift(r"{blends['burrower']}")
+check_hips_shift(r"{blends['redeye_watcher']}")
+
+# Verify Redeye Watcher IK leg lift keeps shin (R_DwlegProc_jnt_0) locked to foot (R_Ftleg_jnt_0)
+bpy.ops.wm.open_mainfile(filepath=r"{blends['redeye_watcher']}")
+arm = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+arm["hfw_rig_master"] = 1.0
+arm["hfw_ik_fk_legs"] = 1.0
+bpy.context.view_layer.update()
+
+def shin_foot_gap():
+    dg = bpy.context.evaluated_depsgraph_get()
+    body = next(o for o in bpy.data.objects if o.type == "MESH" and "BodyMesh" in o.name)
+    ev = body.evaluated_get(dg)
+    em = ev.to_mesh()
+    vp = body.vertex_groups["R_DwlegProc_jnt_0"].index
+    vf = body.vertex_groups["R_Ftleg_jnt_0"].index
+    ap = np.array([list(ev.matrix_world @ v.co) for v in em.vertices if any(g.group == vp and g.weight > 0.5 for g in v.groups)])
+    af = np.array([list(ev.matrix_world @ v.co) for v in em.vertices if any(g.group == vf and g.weight > 0.5 for g in v.groups)])
+    ev.to_mesh_clear()
+    return float(np.min(np.linalg.norm(ap[:, None, :] - af[None, :, :], axis=-1)))
+
+gap_rest = shin_foot_gap()
+arm.pose.bones["CTRL_IK_Leg_R"].location = (0.0, 0.25, 0.35)
+bpy.context.view_layer.update()
+gap_lifted = shin_foot_gap()
+ft_z = float(arm.pose.bones["R_Ftleg_jnt_0"].matrix.to_translation().z)
+assert ft_z > 0.50, f"Watcher IK leg did not lift: ft_z={{ft_z}}"
+assert abs(gap_lifted - gap_rest) < 0.002, f"Watcher shin detached from foot! rest={{gap_rest}} lifted={{gap_lifted}}"
+print("WEIGHTS_AND_CRATE_BLENDER_OK", round(gap_rest * 1000, 2), round(gap_lifted * 1000, 2), round(ft_z, 3))
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(cfg.blender_exe), "--background", "--factory-startup", "--python", str(verify_py)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res.returncode == 0 and "WEIGHTS_AND_CRATE_BLENDER_OK " in res.stdout, f"{res.stdout}\n{res.stderr}"
+    finally:
+        cat.close()
+        game.close()
+
+
 
 
 

@@ -13,6 +13,7 @@ Resolves:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,7 @@ from hfw_toolkit.decima.streaming_graph import HFWGame
 from hfw_toolkit.extract.materials import MaterialInfo, apply_shader_overrides, parse_material
 from hfw_toolkit.extract.meshes import DecodedMesh, decode_mesh_hierarchy
 from hfw_toolkit.extract.skeleton import (
+    JointInfo,
     SkeletonData,
     add_skeleton_helpers,
     decima_mat44_to_np,
@@ -76,6 +78,7 @@ class MachineAssembly:
     official_variant_description: str = ""
     shader_override_count: int = 0
     shader_override_resource_ids: list[str] = field(default_factory=list)
+    variant_index: int = 0
 
 
 def _classify_part_collection(name: str, is_skinned: bool, is_alt_state: bool) -> str:
@@ -1539,6 +1542,143 @@ def resolve_machine_entity_id(
     return best_oid, best["codename"], best["display_name"]
 
 
+def _resolve_machine_skeleton_bind_pose(
+    game: HFWGame,
+    ce: dict[str, Any],
+    smr: dict[str, Any] | None,
+    skel_obj: dict[str, Any],
+    skeleton: SkeletonData,
+    entity_oid: ObjectId,
+    selected_variant: MachineVariantOption | None = None,
+) -> None:
+    """Populate real world/local bind-pose matrices on `skeleton` when `skel_obj.HasBindPose` is False.
+
+    4-Tier Bind-Pose Resolution (preserving `skel_obj`'s exact 0..N-1 joint indices for skinning & animations!):
+      - Tier 1 : smr.Skeleton itself has HasBindPose=True (e.g. Slitherfang, Clawstrider, Tremortusk)
+      - Tier 2a: smr.InitialRepresentationSkeleton with HasBindPose=True (e.g. Thunderjaw 755:4, Bellowback, Snapmaw, Rockbreaker!)
+      - Tier 2b: Superset/matching Skeleton with HasBindPose=True in CE/SMR/Skel/Variant groups (e.g. Slaughterspine 1127:0, Lancehorn 2202:6!)
+      - Tier 2c: PhysicsSkeleton.ReferencePose in CE/SMR/Skel/Variant groups (e.g. Behemoth, Longleg, Shell-Walker, Fireclaw, Frostclaw, Scorcher, Stalker, Stormbird!)
+      - Tier 3 : InverseBindMatrices from SkinnedMeshIndexedJointBindings (last-resort fallback)
+    """
+    if skel_obj.get("HasBindPose") or not skeleton.joints:
+        return
+
+    target_jcount = max(1, len(skeleton.joints))
+    pose_covered = 0
+
+    # Tier 2a: InitialRepresentationSkeleton on SMR
+    if smr is not None:
+        irs_obj = game.resolve_ref(smr.get("InitialRepresentationSkeleton"))
+        if irs_obj is not None and irs_obj.get("HasBindPose"):
+            irs_sd = extract_skeleton(game, irs_obj)
+            pose_covered = skeleton.apply_pose_from_skeleton(irs_sd)
+
+    # Tier 2b: Any Skeleton with HasBindPose=True in GraphAnimationManagerResource or SMR/Skel/CE/Variant groups
+    if pose_covered < int(target_jcount * 0.90):
+        cand_skels: list[dict[str, Any]] = []
+        for comp_ref in ce.get("EntityComponentResources", ()):
+            comp = game.resolve_ref(comp_ref)
+            if comp and comp["_type"] == "GraphAnimationManagerResource":
+                cand = game.resolve_ref(comp.get("Skeleton"))
+                if cand and cand.get("HasBindPose"):
+                    cand_skels.append(cand)
+        search_pose_gids = {skel_obj["_id"].group_id, entity_oid.group_id}
+        if smr is not None:
+            search_pose_gids.add(smr["_id"].group_id)
+        if selected_variant is not None:
+            search_pose_gids.add(selected_variant.group_id)
+        for pgid in list(search_pose_gids):
+            for sg in game.graph.group_subgroups(pgid):
+                if sg not in (1, 2, 3) and ("Skeleton" in game.graph.group_types(sg) or "PhysicsSkeleton" in game.graph.group_types(sg)):
+                    if game.graph.group(sg).num_objects < 8_000:
+                        search_pose_gids.add(sg)
+        for pgid in search_pose_gids:
+            if "Skeleton" not in game.graph.group_types(pgid):
+                continue
+            try:
+                for o in game.read_group(pgid, read_subgroups=False):
+                    if o["_type"] == "Skeleton" and o.get("HasBindPose") and len(o.get("Joints", ())) >= int(target_jcount * 0.80):
+                        cand_skels.append(o)
+            except Exception:
+                continue
+
+        best_sd: SkeletonData | None = None
+        best_hits = pose_covered
+        for cs in cand_skels:
+            csd = extract_skeleton(game, cs)
+            hits = sum(
+                1
+                for ji in skeleton.joints
+                if (ji.uuid and ji.uuid in csd.joint_by_uuid) or (ji.name and ji.name in csd.joint_by_name)
+            )
+            if hits > best_hits:
+                best_hits = hits
+                best_sd = csd
+        if best_sd is not None and best_hits >= int(target_jcount * 0.80):
+            pose_covered = skeleton.apply_pose_from_skeleton(best_sd)
+
+    # Tier 2c: PhysicsSkeleton.ReferencePose (verified < 0.5 mm error across all 163 Thunderjaw bones!)
+    if pose_covered < int(target_jcount * 0.90):
+        ps_gids = {entity_oid.group_id, skel_obj["_id"].group_id}
+        if smr is not None:
+            ps_gids.add(smr["_id"].group_id)
+        if selected_variant is not None:
+            ps_gids.add(selected_variant.group_id)
+        for pgid in list(ps_gids):
+            for sg in game.graph.group_subgroups(pgid):
+                if sg not in (1, 2, 3) and "PhysicsSkeleton" in game.graph.group_types(sg):
+                    if game.graph.group(sg).num_objects < 12_000:
+                        ps_gids.add(sg)
+        best_ps_map: dict[str, np.ndarray] | None = None
+        best_ps_hits = pose_covered
+        for pgid in ps_gids:
+            if "PhysicsSkeleton" not in game.graph.group_types(pgid):
+                continue
+            try:
+                for o in game.read_group(pgid, read_subgroups=False):
+                    if o["_type"] != "PhysicsSkeleton":
+                        continue
+                    wmap = extract_physics_skeleton_world_matrices(o)
+                    hits = sum(1 for ji in skeleton.joints if ji.uuid and ji.uuid in wmap)
+                    if hits > best_ps_hits:
+                        best_ps_hits = hits
+                        best_ps_map = wmap
+            except Exception:
+                continue
+        if best_ps_map is not None and best_ps_hits >= int(target_jcount * 0.80):
+            pose_covered = skeleton.apply_world_matrices_by_uuid(best_ps_map)
+
+    # Tier 3 fallback: InverseBindMatrices (only if Tiers 2a-2c couldn't cover >= 80% of joints)
+    if pose_covered < int(target_jcount * 0.80):
+        ibm_world: dict[int, np.ndarray] = {}
+        search_gids = {entity_oid.group_id}
+        if smr is not None:
+            search_gids.add(smr["_id"].group_id)
+        if selected_variant is not None:
+            search_gids.add(selected_variant.group_id)
+        for gid in list(search_gids):
+            search_gids.update(game.graph.group_subgroups(gid))
+        for gid in search_gids:
+            if "SkinnedMeshIndexedJointBindings" not in game.graph.group_types(gid):
+                continue
+            try:
+                objs = game.read_group(gid, read_subgroups=False)
+            except Exception:
+                continue
+            for o in objs:
+                if o["_type"] == "SkinnedMeshIndexedJointBindings":
+                    jlist = o.get("JointIndexList", ())
+                    mats = o.get("InverseBindMatrices", ())
+                    for jidx, m in zip(jlist, mats):
+                        if jidx not in ibm_world:
+                            try:
+                                ibm_world[int(jidx)] = np.linalg.inv(decima_mat44_to_np(m))
+                            except np.linalg.LinAlgError:
+                                pass
+        if ibm_world:
+            skeleton.apply_inverse_bind_matrices(ibm_world)
+
+
 def resolve_machine_variant_skeleton(
     game: HFWGame,
     entity_oid: ObjectId,
@@ -1551,9 +1691,12 @@ def resolve_machine_variant_skeleton(
     Returns `(resolved_entity_oid, skeleton_id, SkeletonData | None)`.
     If `variant_index` is None and `entity_oid` already matches a specific variant entity (e.g. Horus Drill Tentacles),
     that variant is preserved instead of snapping back to variant 0.
+    Runs full 4-Tier Bind-Pose Resolution whenever `extract_skel=True` so machines with `HasBindPose=False`
+    (Behemoth, Shell-Walker, Longleg, Thunderjaw, Slaughterspine, etc.) get exact rest matrices matching `assemble_machine`.
     """
     ce, smr, variants = discover_machine_variants(game, entity_oid)
     resolved_oid = entity_oid
+    selected_variant: MachineVariantOption | None = None
     if variants:
         if variant_index is None:
             matched = next((i for i, v in enumerate(variants) if v.entity_id == str(entity_oid)), 0)
@@ -1561,6 +1704,7 @@ def resolve_machine_variant_skeleton(
         else:
             vidx = max(0, min(int(variant_index), len(variants) - 1))
         sel = variants[vidx]
+        selected_variant = sel
         if sel.entity_id and sel.entity_id != str(resolved_oid):
             resolved_oid = ObjectId.parse(sel.entity_id)
             ce = game.read_object(resolved_oid, read_subgroups=True)
@@ -1582,7 +1726,18 @@ def resolve_machine_variant_skeleton(
     if skel_obj is None:
         return resolved_oid, "", None
     skel_id = str(skel_obj["_id"])
-    skel_data = extract_skeleton(game, skel_obj) if extract_skel else None
+    skel_data: SkeletonData | None = None
+    if extract_skel:
+        skel_data = extract_skeleton(game, skel_obj)
+        _resolve_machine_skeleton_bind_pose(
+            game,
+            ce,
+            smr,
+            skel_obj,
+            skel_data,
+            resolved_oid,
+            selected_variant,
+        )
     return resolved_oid, skel_id, skel_data
 
 
@@ -1625,19 +1780,26 @@ def assemble_machine(
 
     skeleton = extract_skeleton(game, skel_obj, helper_objs)
 
-    helper_seed_gids: set[int] = {entity_oid.group_id, smr["_id"].group_id, skel_obj["_id"].group_id}
+    primary_helper_gids: list[int] = [smr["_id"].group_id, skel_obj["_id"].group_id, entity_oid.group_id]
     if selected_variant is not None:
         if selected_variant.destructibility_id:
             selected_dr = game.read_object(ObjectId.parse(selected_variant.destructibility_id), read_subgroups=True)
-        helper_seed_gids.add(selected_variant.group_id)
+        primary_helper_gids.append(selected_variant.group_id)
 
-    helper_gids: set[int] = set(helper_seed_gids)
-    for seed_g in list(helper_seed_gids):
+    helper_gids_seen: set[int] = set()
+    ordered_helper_gids: list[int] = []
+    for g in primary_helper_gids:
+        if g not in helper_gids_seen:
+            helper_gids_seen.add(g)
+            ordered_helper_gids.append(g)
+    sub_helper_gids: set[int] = set()
+    for seed_g in list(ordered_helper_gids):
         for sg in game.graph.group_subgroups(seed_g):
-            if sg > 20 and "SkeletonHelpers" in game.graph.group_types(sg) and game.graph.group(sg).num_objects < 15_000:
-                helper_gids.add(sg)
+            if sg > 20 and sg not in helper_gids_seen and "SkeletonHelpers" in game.graph.group_types(sg) and game.graph.group(sg).num_objects < 15_000:
+                sub_helper_gids.add(sg)
+    ordered_helper_gids.extend(sorted(sub_helper_gids))
 
-    for hgid in helper_gids:
+    for hgid in ordered_helper_gids:
         if "SkeletonHelpers" not in game.graph.group_types(hgid):
             continue
         try:
@@ -1648,120 +1810,16 @@ def assemble_machine(
         except Exception:
             pass
 
-    # 4-Tier Bind-Pose Resolution (preserving `skel_obj`'s exact 0..N-1 joint indices for skinning!):
-    # Tier 1 : smr.Skeleton itself has HasBindPose=True (e.g. Slitherfang, Clawstrider, Tremortusk)
-    # Tier 2a: smr.InitialRepresentationSkeleton with HasBindPose=True (e.g. Thunderjaw 755:4, Bellowback, Snapmaw, Rockbreaker!)
-    # Tier 2b: Superset/matching Skeleton with HasBindPose=True in CE/SMR/Skel/Variant groups (e.g. Slaughterspine 1127:0, Lancehorn 2202:6!)
-    # Tier 2c: PhysicsSkeleton.ReferencePose in CE/SMR/Skel/Variant groups (e.g. Behemoth, Fireclaw, Frostclaw, Scorcher, Shell-Walker, Skydrifter, Stalker, Stormbird!)
-    # Tier 3 : InverseBindMatrices from SkinnedMeshIndexedJointBindings (last-resort fallback)
-    if not skel_obj.get("HasBindPose"):
-        target_jcount = max(1, len(skeleton.joints))
-        pose_covered = 0
-
-        # Tier 2a: InitialRepresentationSkeleton on SMR
-        irs_obj = game.resolve_ref(smr.get("InitialRepresentationSkeleton"))
-        if irs_obj is not None and irs_obj.get("HasBindPose"):
-            irs_sd = extract_skeleton(game, irs_obj)
-            pose_covered = skeleton.apply_pose_from_skeleton(irs_sd)
-
-        # Tier 2b: Any Skeleton with HasBindPose=True in GraphAnimationManagerResource or SMR/Skel/CE/Variant groups
-        if pose_covered < int(target_jcount * 0.90):
-            cand_skels: list[dict[str, Any]] = []
-            for comp_ref in ce.get("EntityComponentResources", ()):
-                comp = game.resolve_ref(comp_ref)
-                if comp and comp["_type"] == "GraphAnimationManagerResource":
-                    cand = game.resolve_ref(comp.get("Skeleton"))
-                    if cand and cand.get("HasBindPose"):
-                        cand_skels.append(cand)
-            search_pose_gids = {smr["_id"].group_id, skel_obj["_id"].group_id, entity_oid.group_id}
-            if selected_variant is not None:
-                search_pose_gids.add(selected_variant.group_id)
-            for pgid in list(search_pose_gids):
-                for sg in game.graph.group_subgroups(pgid):
-                    if sg not in (1, 2, 3) and ("Skeleton" in game.graph.group_types(sg) or "PhysicsSkeleton" in game.graph.group_types(sg)):
-                        if game.graph.group(sg).num_objects < 8_000:
-                            search_pose_gids.add(sg)
-            for pgid in search_pose_gids:
-                if "Skeleton" not in game.graph.group_types(pgid):
-                    continue
-                try:
-                    for o in game.read_group(pgid, read_subgroups=False):
-                        if o["_type"] == "Skeleton" and o.get("HasBindPose") and len(o.get("Joints", ())) >= int(target_jcount * 0.80):
-                            cand_skels.append(o)
-                except Exception:
-                    continue
-
-            best_sd: SkeletonData | None = None
-            best_hits = pose_covered
-            for cs in cand_skels:
-                csd = extract_skeleton(game, cs)
-                hits = sum(
-                    1
-                    for ji in skeleton.joints
-                    if (ji.uuid and ji.uuid in csd.joint_by_uuid) or (ji.name and ji.name in csd.joint_by_name)
-                )
-                if hits > best_hits:
-                    best_hits = hits
-                    best_sd = csd
-            if best_sd is not None and best_hits >= int(target_jcount * 0.80):
-                pose_covered = skeleton.apply_pose_from_skeleton(best_sd)
-
-        # Tier 2c: PhysicsSkeleton.ReferencePose (verified < 0.5 mm error across all 163 Thunderjaw bones!)
-        if pose_covered < int(target_jcount * 0.90):
-            ps_gids = {entity_oid.group_id, smr["_id"].group_id, skel_obj["_id"].group_id}
-            if selected_variant is not None:
-                ps_gids.add(selected_variant.group_id)
-            for pgid in list(ps_gids):
-                for sg in game.graph.group_subgroups(pgid):
-                    if sg not in (1, 2, 3) and "PhysicsSkeleton" in game.graph.group_types(sg):
-                        if game.graph.group(sg).num_objects < 12_000:
-                            ps_gids.add(sg)
-            best_ps_map: dict[str, np.ndarray] | None = None
-            best_ps_hits = pose_covered
-            for pgid in ps_gids:
-                if "PhysicsSkeleton" not in game.graph.group_types(pgid):
-                    continue
-                try:
-                    for o in game.read_group(pgid, read_subgroups=False):
-                        if o["_type"] != "PhysicsSkeleton":
-                            continue
-                        wmap = extract_physics_skeleton_world_matrices(o)
-                        hits = sum(1 for ji in skeleton.joints if ji.uuid and ji.uuid in wmap)
-                        if hits > best_ps_hits:
-                            best_ps_hits = hits
-                            best_ps_map = wmap
-                except Exception:
-                    continue
-            if best_ps_map is not None and best_ps_hits >= int(target_jcount * 0.80):
-                pose_covered = skeleton.apply_world_matrices_by_uuid(best_ps_map)
-
-        # Tier 3 fallback: InverseBindMatrices (only if Tiers 2a-2c couldn't cover >= 80% of joints)
-        if pose_covered < int(target_jcount * 0.80):
-            ibm_world: dict[int, np.ndarray] = {}
-            search_gids = {smr["_id"].group_id, entity_oid.group_id}
-            if selected_variant is not None:
-                search_gids.add(selected_variant.group_id)
-            for gid in list(search_gids):
-                search_gids.update(game.graph.group_subgroups(gid))
-            for gid in search_gids:
-                if "SkinnedMeshIndexedJointBindings" not in game.graph.group_types(gid):
-                    continue
-                try:
-                    objs = game.read_group(gid, read_subgroups=False)
-                except Exception:
-                    continue
-                for o in objs:
-                    if o["_type"] == "SkinnedMeshIndexedJointBindings":
-                        jlist = o.get("JointIndexList", ())
-                        mats = o.get("InverseBindMatrices", ())
-                        for jidx, m in zip(jlist, mats):
-                            if jidx not in ibm_world:
-                                try:
-                                    ibm_world[int(jidx)] = np.linalg.inv(decima_mat44_to_np(m))
-                                except np.linalg.LinAlgError:
-                                    pass
-            if ibm_world:
-                skeleton.apply_inverse_bind_matrices(ibm_world)
+    # 4-Tier Bind-Pose Resolution (shared with resolve_machine_variant_skeleton so animation packs match 1:1!)
+    _resolve_machine_skeleton_bind_pose(
+        game,
+        ce,
+        smr,
+        skel_obj,
+        skeleton,
+        entity_oid,
+        selected_variant,
+    )
 
     parts: list[AssembledPart] = []
     seen_mesh_attach_keys: set[tuple[str, str | None, int | None, int]] = set()
@@ -1789,33 +1847,309 @@ def assemble_machine(
                     pass
 
     def _align_skinned_bone_indices(dm: DecodedMesh) -> None:
-        """Align a skinned mesh's bone indices to `skeleton` if the mesh references a different Skeleton object."""
+        """Align a skinned mesh's bone indices to `skeleton`, appending missing mesh-skeleton joints cleanly!
+
+        CRITICAL FIX (16/44 HFW machines):
+        Many HFW machines have `RegularSkinnedMeshResource.Skeleton` with extra procedural, claw, lower-leg,
+        ear, sac, or PBD joints beyond `SMR.Skeleton` (e.g. Redeye Watcher `R/L_DwlegProc_jnt_0`, Burrower
+        `L/R_Ear_djnt_0`, Rockbreaker 31 claw/wrist joints, Snapmaw 12 bubble/scale joints, Corruptor 65
+        leg piston joints, Longleg chest lungs, Scrounger grinders, etc.).
+        Previously those missing indices silently defaulted to `0` (`rootBone`), causing legs, claws, ears,
+        bubbles, and lungs to detach and stay pinned to the origin during posing and animation!
+        Now:
+          1. Original `SMR.Skeleton` indices `0..N-1` are preserved 100% untouched (animations stay 1:1!).
+          2. Any referenced missing joint (plus its missing ancestors) is appended onto `skeleton.joints`
+             with its exact bind-pose world matrix and proper hierarchical parent.
+          3. Procedural twin joints (e.g. Watcher `R/L_DwlegProc_jnt_0` -> `R/L_Dwleg_jnt_0`) are parented
+             to their non-proc sibling when closer so they track knee/shin bends cleanly without a runtime solver.
+          4. World-space PBD cloth/sac joints (`parent_index < 0`) are re-parented to their dominant co-weighted
+             body bone (or nearest non-root/non-IK/non-PBD body bone) so sacs/mudflaps follow the body!
+          5. Accidental LOD weights onto `ik<N>_<RealBone>` targets (e.g. Rockbreaker LOD2 `ik1_LF_Leg_0_jnt`)
+             are cleanly remapped to their matching real deform bone (`LF_Leg_0_jnt`).
+        """
         if not dm.is_skinned or not dm.skeleton_joint_names or id(dm) in aligned_mesh_obj_ids:
             return
         aligned_mesh_obj_ids.add(id(dm))
-        if dm.skeleton_id == skeleton.object_id and len(dm.skeleton_joint_names) == len(skeleton.joints):
-            return
-        # Check if 1:1 identity already holds by UUID/name
-        same = len(dm.skeleton_joint_names) == len(skeleton.joints) and all(
-            (u and u == j.uuid) or (n == j.name)
-            for u, n, j in zip(dm.skeleton_joint_uuids, dm.skeleton_joint_names, skeleton.joints)
+
+        hips_idx = next(
+            (j.index for j in skeleton.joints if j.name.lower() in ("hipsbone", "c_hips_sjnt_0", "pelvis")),
+            None,
         )
-        if same:
+
+        def _in_hips_subtree(ji: int) -> bool:
+            if hips_idx is None:
+                return ji > 1
+            cur = ji
+            seen_c: set[int] = set()
+            while 0 <= cur < len(skeleton.joints) and cur not in seen_c:
+                if cur == hips_idx:
+                    return True
+                seen_c.add(cur)
+                cur = skeleton.joints[cur].parent_index
+            return False
+
+        def _is_real_body_bone(j: JointInfo) -> bool:
+            jl = j.name.lower()
+            if j.index <= 1 or jl in ("rootbone", "groundbone", "propjoint"):
+                return False
+            if jl.startswith("ik") or "_pbd" in jl or "pbdgeo" in jl or "pbdmesh" in jl or "_jbd" in jl:
+                return False
+            return _in_hips_subtree(j.index)
+
+        # Collect which source mesh_skel indices are actually weighted on at least one vertex
+        used_src: set[int] = set()
+        for pr in dm.primitives:
+            if pr.bone_indices is None:
+                continue
+            if pr.bone_weights is not None:
+                used_src.update(int(x) for x in np.unique(pr.bone_indices[pr.bone_weights > 1e-5]))
+            else:
+                used_src.update(int(x) for x in np.unique(pr.bone_indices))
+        if not used_src:
             return
-        # Build lookup from mesh_skel index -> unified skeleton index (UUID first, then Name)
-        lut = np.zeros(len(dm.skeleton_joint_names), dtype=np.uint16)
+
+        n_src = len(dm.skeleton_joint_names)
+        lut = np.full(n_src, -1, dtype=np.int32)
+        lower_skel_by_name = {j.name.lower(): j for j in skeleton.joints}
+
+        # Pass 1: Match existing joints by UUID, then exact name
+        bad_non_hips_src: list[tuple[int, JointInfo]] = []
         for src_i, (su, sn) in enumerate(zip(dm.skeleton_joint_uuids, dm.skeleton_joint_names)):
             tgt = skeleton.joint_by_uuid.get(su) if su else None
             if tgt is None and sn:
                 tgt = skeleton.joint_by_name.get(sn)
             if tgt is not None:
+                # Remap accidental LOD weights on IK solver targets (`ik1_LF_Leg_0_jnt`, `ik2_pelvisBone`)
+                # or `rootBone`/`groundBone` outside the hipsBone subtree onto their matching real deform bone!
+                if src_i in used_src and hips_idx is not None and not _in_hips_subtree(tgt.index):
+                    remapped: JointInfo | None = None
+                    m_ik = re.match(r"^ik\d*_(.+)$", tgt.name, re.IGNORECASE)
+                    if m_ik:
+                        base_cand = skeleton.joint_by_name.get(m_ik.group(1)) or lower_skel_by_name.get(
+                            m_ik.group(1).lower()
+                        )
+                        if (
+                            base_cand is not None
+                            and _in_hips_subtree(base_cand.index)
+                            and float(np.linalg.norm(base_cand.world_matrix[:3, 3] - tgt.world_matrix[:3, 3])) < 0.20
+                        ):
+                            remapped = base_cand
+                        else:
+                            # Exact-position real body bone fallback (e.g. Rockbreaker LOD2 `ik2_pelvisBone` -> `C_Spine_4_jnt`)
+                            coincident = [
+                                j
+                                for j in skeleton.joints
+                                if _is_real_body_bone(j)
+                                and float(np.linalg.norm(j.world_matrix[:3, 3] - tgt.world_matrix[:3, 3])) < 0.05
+                            ]
+                            if coincident:
+                                remapped = min(
+                                    coincident,
+                                    key=lambda j: float(np.linalg.norm(j.world_matrix[:3, 3] - tgt.world_matrix[:3, 3])),
+                                )
+                    if remapped is not None:
+                        tgt = remapped
+                    else:
+                        bad_non_hips_src.append((src_i, tgt))
                 lut[src_i] = tgt.index
-            elif src_i < len(skeleton.joints):
-                lut[src_i] = src_i
+
+        # Pass 1b: Remap any remaining stray LOD weights on `rootBone`/`groundBone`/unmatched `ik*`
+        # to their dominant co-weighted real body bone (e.g. Rockbreaker LOD2 ExhaustPort_WeakPoint `groundBone` -> `C_Spine_4_jnt`)
+        if bad_non_hips_src and hips_idx is not None:
+            real_body_for_remap = [j for j in skeleton.joints if _is_real_body_bone(j)]
+            for src_i, bad_tgt in bad_non_hips_src:
+                votes: dict[int, float] = {}
+                v_sum = np.zeros(3, dtype=np.float64)
+                w_sum = 0.0
+                for pr in dm.primitives:
+                    if pr.bone_indices is None or len(pr.positions) == 0:
+                        continue
+                    bi = pr.bone_indices
+                    bw = pr.bone_weights if pr.bone_weights is not None else np.ones_like(bi, dtype=np.float32)
+                    vmask = np.any((bi == src_i) & (bw > 1e-5), axis=1)
+                    if not np.any(vmask):
+                        continue
+                    v_idxs = np.flatnonzero(vmask)
+                    w_m = np.sum(np.where(bi[v_idxs] == src_i, bw[v_idxs], 0.0), axis=1)
+                    wt = float(w_m.sum())
+                    if wt > 1e-6:
+                        v_sum += np.sum(pr.positions[v_idxs].astype(np.float64) * w_m[:, None], axis=0)
+                        w_sum += wt
+                    sub_bi, sub_bw = bi[v_idxs], bw[v_idxs]
+                    for other_si in np.unique(sub_bi[sub_bw > 1e-5]):
+                        osi = int(other_si)
+                        if osi == src_i or osi < 0 or osi >= n_src or lut[osi] < 0:
+                            continue
+                        oj = skeleton.joints[int(lut[osi])]
+                        if _is_real_body_bone(oj):
+                            votes[oj.index] = votes.get(oj.index, 0.0) + float(np.sum(sub_bw[sub_bi == osi]))
+                if votes:
+                    lut[src_i] = max(votes.items(), key=lambda kv: kv[1])[0]
+                elif real_body_for_remap and w_sum > 1e-6:
+                    centroid = v_sum / w_sum
+                    lut[src_i] = min(
+                        real_body_for_remap,
+                        key=lambda j: float(np.linalg.norm(j.world_matrix[:3, 3] - centroid)),
+                    ).index
+
+        # Pass 2: Append any referenced missing joints (and their missing ancestors) onto `skeleton.joints`
+        missing_used = [si for si in sorted(used_src) if 0 <= si < n_src and lut[si] < 0]
+        if missing_used:
+            # Precompute co-weighted real body bone votes & weighted vertex centroids for missing joints
+            co_votes: dict[int, dict[int, float]] = {}
+            vert_pos_sum: dict[int, np.ndarray] = {}
+            vert_w_sum: dict[int, float] = {}
+            missing_set = set(missing_used)
+            for pr in dm.primitives:
+                if pr.bone_indices is None or len(pr.positions) == 0:
+                    continue
+                bi = pr.bone_indices
+                bw = pr.bone_weights if pr.bone_weights is not None else np.ones_like(bi, dtype=np.float32)
+                for m_si in missing_set:
+                    vmask = np.any((bi == m_si) & (bw > 1e-5), axis=1)
+                    if not np.any(vmask):
+                        continue
+                    v_idxs = np.flatnonzero(vmask)
+                    w_m = np.sum(np.where(bi[v_idxs] == m_si, bw[v_idxs], 0.0), axis=1)
+                    w_tot = float(w_m.sum())
+                    if w_tot > 1e-6:
+                        vert_pos_sum[m_si] = vert_pos_sum.get(m_si, np.zeros(3, dtype=np.float64)) + np.sum(
+                            pr.positions[v_idxs].astype(np.float64) * w_m[:, None], axis=0
+                        )
+                        vert_w_sum[m_si] = vert_w_sum.get(m_si, 0.0) + w_tot
+                    # Accumulate co-occurring non-PBD body bone weights on the same vertices
+                    sub_bi = bi[v_idxs]
+                    sub_bw = bw[v_idxs]
+                    for other_si in np.unique(sub_bi[sub_bw > 1e-5]):
+                        osi = int(other_si)
+                        if osi == m_si or osi < 0 or osi >= n_src or lut[osi] < 0:
+                            continue
+                        oj = skeleton.joints[int(lut[osi])]
+                        if not _is_real_body_bone(oj):
+                            continue
+                        ow = float(np.sum(sub_bw[sub_bi == osi]))
+                        if ow > 1e-5:
+                            d = co_votes.setdefault(m_si, {})
+                            d[oj.index] = d.get(oj.index, 0.0) + ow
+
+            real_body_joints = [j for j in skeleton.joints if _is_real_body_bone(j)]
+
+            def _find_best_body_parent(src_i: int, sn: str, wmat: np.ndarray) -> int:
+                votes = co_votes.get(src_i)
+                if votes:
+                    return max(votes.items(), key=lambda kv: kv[1])[0]
+                ref_pos = wmat[:3, 3]
+                if float(np.linalg.norm(ref_pos)) < 1e-4 and vert_w_sum.get(src_i, 0.0) > 1e-6:
+                    ref_pos = vert_pos_sum[src_i] / vert_w_sum[src_i]
+                if not real_body_joints:
+                    return hips_idx if hips_idx is not None else 0
+                sn_low = sn.lower()
+                want_side = "l" if (sn_low.startswith(("l_", "lb_", "lf_")) or "_left" in sn_low or "left" in sn_low) else (
+                    "r" if (sn_low.startswith(("r_", "rb_", "rf_")) or "_right" in sn_low or "right" in sn_low) else ""
+                )
+                cands = real_body_joints
+                if want_side:
+                    side_cands = [
+                        j
+                        for j in real_body_joints
+                        if j.name.lower().startswith((f"{want_side}_", f"{want_side}b_", f"{want_side}f_"))
+                        or (want_side == "l" and "left" in j.name.lower())
+                        or (want_side == "r" and "right" in j.name.lower())
+                    ]
+                    if side_cands:
+                        cands = side_cands
+                best_j = min(cands, key=lambda j: float(np.linalg.norm(j.world_matrix[:3, 3] - ref_pos)))
+                return best_j.index
+
+            resolving: set[int] = set()
+
+            def _ensure_missing_joint(src_i: int) -> int:
+                if lut[src_i] >= 0:
+                    return int(lut[src_i])
+                if src_i in resolving:
+                    return hips_idx if hips_idx is not None else 0
+                resolving.add(src_i)
+
+                su = dm.skeleton_joint_uuids[src_i] if src_i < len(dm.skeleton_joint_uuids) else None
+                sn = dm.skeleton_joint_names[src_i] if src_i < len(dm.skeleton_joint_names) else f"extra_jnt_{src_i}"
+                mp = dm.skeleton_joint_parents[src_i] if src_i < len(dm.skeleton_joint_parents) else -1
+                wmat = (
+                    dm.skeleton_joint_world_mats[src_i].copy()
+                    if src_i < len(dm.skeleton_joint_world_mats)
+                    else np.eye(4, dtype=np.float64)
+                )
+                # If world matrix is still identity at origin, anchor it at its vertices' centroid
+                if np.allclose(wmat, np.eye(4)) and vert_w_sum.get(src_i, 0.0) > 1e-6:
+                    wmat[:3, 3] = vert_pos_sum[src_i] / vert_w_sum[src_i]
+
+                sn_low = sn.lower()
+                is_pbd = any(tok in sn_low for tok in ("_pbd", "pbdgeo", "pbdmesh", "_jbd"))
+
+                parent_idx: int
+                if is_pbd or mp < 0 or mp == src_i:
+                    parent_idx = _find_best_body_parent(src_i, sn, wmat)
+                else:
+                    parent_idx = _ensure_missing_joint(mp)
+                    if parent_idx <= 1 and hips_idx is not None:
+                        parent_idx = _find_best_body_parent(src_i, sn, wmat)
+
+                # Procedural twin override (e.g. Redeye Watcher `R_DwlegProc_jnt_0` -> `R_Dwleg_jnt_0`,
+                # Bellowback `SacSacleJnt0_proc` -> `SacSacleJnt0`):
+                # Without Decima's runtime procedural solver, parenting to the matching non-proc sibling/limb joint
+                # keeps lower-leg struts and sac scales locked to the animated/IK bone with exact rest pose!
+                if "proc" in sn_low and not is_pbd:
+                    stripped_nm = re.sub(r"_?proc(?:jnt)?", "", sn, flags=re.IGNORECASE)
+                    twin = skeleton.joint_by_name.get(stripped_nm) or lower_skel_by_name.get(stripped_nm.lower())
+                    if twin is not None and _is_real_body_bone(twin) and twin.index != parent_idx:
+                        is_sibling = twin.parent_index == parent_idx
+                        d_twin = float(np.linalg.norm(wmat[:3, 3] - twin.world_matrix[:3, 3]))
+                        d_raw = (
+                            float(np.linalg.norm(wmat[:3, 3] - skeleton.joints[parent_idx].world_matrix[:3, 3]))
+                            if 0 <= parent_idx < len(skeleton.joints)
+                            else 999.0
+                        )
+                        if is_sibling or (d_twin < 0.35 and d_twin < d_raw):
+                            parent_idx = twin.index
+
+                if 0 <= parent_idx < len(skeleton.joints):
+                    try:
+                        lmat = np.linalg.inv(skeleton.joints[parent_idx].world_matrix) @ wmat
+                    except np.linalg.LinAlgError:
+                        lmat = np.eye(4, dtype=np.float64)
+                else:
+                    lmat = wmat.copy()
+
+                new_idx = len(skeleton.joints)
+                ji = JointInfo(
+                    index=new_idx,
+                    name=sn or f"extra_jnt_{src_i}",
+                    parent_index=parent_idx,
+                    uuid=su,
+                    local_matrix=lmat,
+                    world_matrix=wmat,
+                )
+                skeleton.joints.append(ji)
+                if su and su not in skeleton.joint_by_uuid:
+                    skeleton.joint_by_uuid[su] = ji
+                if ji.name and ji.name not in skeleton.joint_by_name:
+                    skeleton.joint_by_name[ji.name] = ji
+                    lower_skel_by_name[ji.name.lower()] = ji
+                lut[src_i] = new_idx
+                resolving.discard(src_i)
+                return new_idx
+
+            for m_si in missing_used:
+                _ensure_missing_joint(m_si)
+
+        # Remap bone indices only if any used index differs from identity
+        needs_remap = any(lut[si] != si for si in used_src if 0 <= si < n_src)
+        if not needs_remap:
+            return
+        lut_u16 = np.where(lut >= 0, lut, 0).astype(np.uint16)
         for pr in dm.primitives:
-            if pr.bone_indices is not None and len(lut) > 0:
-                safe = np.clip(pr.bone_indices, 0, len(lut) - 1)
-                pr.bone_indices = lut[safe]
+            if pr.bone_indices is not None and len(lut_u16) > 0:
+                safe = np.clip(pr.bone_indices, 0, len(lut_u16) - 1)
+                pr.bone_indices = lut_u16[safe]
 
     def _add_model_part(
         mpr: dict[str, Any],
@@ -1990,7 +2324,7 @@ def assemble_machine(
 
     # Step 2b: Assemble attached `ChildEntityComponentResource` modules (Tremortusk cannons, Shellsnapper 4x turrets,
     # Shell-Walker cargo crate/shield, Behemoth cargo container, Tallneck head module, Sunwing/Waterwing shields!)
-    def _assemble_child_entity(child_comp: dict[str, Any], child_idx: int) -> None:
+    def _assemble_child_entity(child_comp: dict[str, Any], child_idx: int, label_override: str = "") -> None:
         child_ent = game.resolve_ref(child_comp.get("EntityResource"))
         if not child_ent:
             return
@@ -2107,6 +2441,9 @@ def assemble_machine(
                     sub_mat = c_wmat
             _emit_child_mesh(mroot, plbl, sub_mat, source_kind, enabled_default, state_index)
 
+        is_cargo_child = bool(label_override) or any(
+            cc and cc.get("_type") == "AICargoContainerComponentResource" for cc in child_comps
+        )
         if child_dr is not None:
             for pi, pref in enumerate(child_dr.get("ConvertedParts", ())):
                 dp = game.resolve_ref(pref)
@@ -2115,12 +2452,14 @@ def assemble_machine(
                 dp_j = dp.get("AttachToJointID")
                 dp_ju = dp_j.uuid if isinstance(dp_j, UUIDRef) else None
                 dp_bn = dp.get("BoneName", "")
+                base_lbl = label_override or ("CargoCrate" if is_cargo_child else "Part")
+                default_lbl = (base_lbl if (pi == 0 and (label_override or is_cargo_child)) else f"{base_lbl}{pi}")
                 init_st = game.resolve_ref(dp.get("InitialState"))
                 init_id = init_st["_id"] if init_st else None
                 if init_st:
                     mpr = game.resolve_ref(init_st.get("ModelPartResource"))
                     if mpr:
-                        _emit_child_mpr(mpr, "DestructibilityIntact", dp_ju, dp_bn, True, 0, f"Part{pi}")
+                        _emit_child_mpr(mpr, "DestructibilityIntact", dp_ju, dp_bn, True, 0, default_lbl)
                 if include_broken_states:
                     alt_i = 0
                     for sref in dp.get("AllAvailableStates", ()):
@@ -2130,7 +2469,7 @@ def assemble_machine(
                         mpr = game.resolve_ref(st.get("ModelPartResource"))
                         if mpr:
                             alt_i += 1
-                            _emit_child_mpr(mpr, "DestructibilityAltState", dp_ju, dp_bn, False, alt_i, f"Part{pi}")
+                            _emit_child_mpr(mpr, "DestructibilityAltState", dp_ju, dp_bn, False, alt_i, default_lbl)
 
         if child_smr is not None:
             c_inits = child_smr.get("InitiallyEnabledStates") or ()
@@ -2179,6 +2518,74 @@ def assemble_machine(
                     except Exception:
                         pass
                     child_idx_counter += 1
+            except Exception:
+                pass
+
+    # Also recover SpawnSetup-attached cargo containers (e.g. Shell-Walker's hexagonal Cargo Crate `33961:0`
+    # mounted via `ChildEntityComponentResource` + `AttachToHelperMoverResource` -> `Box_Lx_helper`).
+    cargo_subgroups: list[int] = []
+    for sg in game.graph.group_subgroups(entity_oid.group_id):
+        if sg <= 20 or game.graph.group(sg).num_objects > 2000:
+            continue
+        sg_types = game.graph.group_types(sg)
+        if "AICargoContainerComponentResource" in sg_types and "AttachToHelperMoverResource" in sg_types:
+            cargo_subgroups.append(sg)
+    for cargo_gid in sorted(cargo_subgroups):
+        found_cargo_child = False
+        for c_sg in sorted(game.graph.supergroups.get(cargo_gid, ()), key=lambda x: game.graph.group(x).num_objects):
+            if game.graph.group(c_sg).num_objects > 32:
+                continue
+            if "ChildEntityComponentResource" not in game.graph.group_types(c_sg):
+                continue
+            try:
+                for c_obj in game.read_group(c_sg, read_subgroups=True):
+                    if c_obj.get("_type") != "ChildEntityComponentResource":
+                        continue
+                    cid = str(c_obj.get("_id", ""))
+                    if cid in seen_child_ids:
+                        continue
+                    mv = game.resolve_ref(c_obj.get("MoverResource"))
+                    if not mv:
+                        continue
+                    ohl = mv.get("OrientationHelperLink") or {}
+                    oj = ohl.get("Joint")
+                    oju = oj.uuid if isinstance(oj, UUIDRef) else None
+                    mh = mv.get("Helper") or ""
+                    _, mjidx, mhlp, _, _ = skeleton.resolve_attachment(joint_uuid=oju, helper_name=mh)
+                    if mjidx is None and mhlp is None:
+                        continue
+                    seen_child_ids.add(cid)
+                    _assemble_child_entity(c_obj, child_idx_counter, label_override="CargoCrate")
+                    child_idx_counter += 1
+                    found_cargo_child = True
+            except Exception:
+                continue
+        if not found_cargo_child:
+            try:
+                c_objs = game.read_group(cargo_gid, read_subgroups=True)
+                mv = next((o for o in c_objs if o.get("_type") == "AttachToHelperMoverResource"), None)
+                ent = next(
+                    (
+                        o
+                        for o in c_objs
+                        if o.get("_type") == "EntityResource"
+                        and any(
+                            (rc := game.resolve_ref(r))
+                            and rc.get("_type") in ("DestructibilityResource", "StaticModelResource", "SkinnedModelResource")
+                            for r in o.get("EntityComponentResources", ())
+                        )
+                    ),
+                    None,
+                )
+                if mv is not None and ent is not None:
+                    ohl = mv.get("OrientationHelperLink") or {}
+                    oj = ohl.get("Joint")
+                    oju = oj.uuid if isinstance(oj, UUIDRef) else None
+                    mh = mv.get("Helper") or ""
+                    _, mjidx, mhlp, _, _ = skeleton.resolve_attachment(joint_uuid=oju, helper_name=mh)
+                    if mjidx is not None or mhlp is not None:
+                        _assemble_child_entity({"EntityResource": ent, "MoverResource": mv}, child_idx_counter, label_override="CargoCrate")
+                        child_idx_counter += 1
             except Exception:
                 pass
 
@@ -2352,4 +2759,5 @@ def assemble_machine(
         official_variant_description=cr_desc or (selected_variant.official_description if selected_variant else ""),
         shader_override_count=total_override_hits,
         shader_override_resource_ids=override_res_ids,
+        variant_index=selected_variant.variant_index if selected_variant else max(0, int(variant_index)),
     )

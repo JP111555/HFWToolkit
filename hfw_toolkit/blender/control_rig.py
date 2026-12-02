@@ -186,7 +186,13 @@ def _is_ignored_bone(name: str) -> bool:
         return True
     if "middlearm" in low or "middlemouth" in low:
         return False
-    return any(tok in low for tok in _IGNORE_TOKENS)
+    for tok in _IGNORE_TOKENS:
+        if tok in low:
+            # Never confuse mechanical "spring"/"bearing"/"steering"/"string" with finger "ring"
+            if tok == "ring" and any(w in low for w in ("spring", "bearing", "steering", "string", "wiring", "firing")):
+                continue
+            return True
+    return False
 
 
 def _is_detail_forbidden(name: str) -> bool:
@@ -571,23 +577,23 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
         if len(cleaned) < 3:
             return None
 
-        # Extract leading scapula/shoulder/hip-root joint if chain has >= 4 bones (gives quadrupeds clean shoulder articulation!)
-        shoulder_bone: str | None = None
+        # Extract leading scapula/shoulder/hip-root joints if chain has >= 4 bones (never drop intermediate limb bones!)
+        upper_bones: list[str] = []
         if len(cleaned) >= 4 and any(
             k in cleaned[0].lower() for k in ("scapula", "shoulder", "hipbase", "fronthip", "backhip", "midhip")
         ):
-            shoulder_bone = cleaned[0]
+            upper_bones.append(cleaned[0])
             cleaned = cleaned[1:]
-        # Skip flat hip-offset lead bone on 5-6 bone machine legs (e.g. Dreadwing/Glinthawk/Shellsnapper `leg_0 -> leg_1` horizontal offset)
-        while (
+        # Extract at most one flat hip/shoulder-offset lead bone on 5-6 bone machine legs (e.g. Burrower `L_arm_sjnt_0`,
+        # Dreadwing/Glinthawk/Shellsnapper horizontal offset) into `upper_bones` so it stays driven!
+        if (
             len(cleaned) >= 5
             and not allow_flipper
             and len(cleaned) <= 6
-            and abs(head_map[cleaned[1]][2] - head_map[cleaned[0]][2]) < rig_height * 0.12
+            and abs(head_map[cleaned[1]][2] - head_map[cleaned[0]][2]) < rig_height * 0.10
             and head_map[cleaned[4]][2] < head_map[cleaned[3]][2] - rig_height * 0.06
         ):
-            if shoulder_bone is None:
-                shoulder_bone = cleaned[0]
+            upper_bones.append(cleaned[0])
             cleaned = cleaned[1:]
 
         extra_fk: list[str] = []
@@ -600,7 +606,9 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
             chain_len = 3
         elif len(cleaned) >= 4:
             if len(cleaned) > 4:
-                # Prefer cutting at an explicit ankle/foot/hoof bone if present, else pick the 4 bones landing nearest ground
+                # Prefer cutting at an explicit ankle/foot/hoof bone if present, else keep full articulated leg!
+                # NEVER silently drop leading upper-limb bones (fixes detached legs & frozen shoulder/hip plates
+                # on Burrower, Redeye Watcher, Longleg, Bristleback, Clamberjaw, Dreadwing, Tremortusk, etc.).
                 foot_idx = next(
                     (
                         i
@@ -610,31 +618,63 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
                     None,
                 )
                 if foot_idx is not None:
-                    cleaned = cleaned[max(0, foot_idx - 3) : foot_idx + 1]
+                    start_i = max(0, foot_idx - 3)
+                    upper_bones.extend(cleaned[:start_i])
+                    extra_fk = cleaned[foot_idx + 1 :]
+                    cleaned = cleaned[start_i : foot_idx + 1]
                 elif any("hip" in b.lower() or "pelvis" in b.lower() or "shoulder" in b.lower() for b in cleaned[:2]):
-                    cleaned = cleaned[-4:]
-                elif head_map[cleaned[4]][2] < head_map[cleaned[3]][2] - rig_height * 0.08:
-                    cleaned = cleaned[1:5]
+                    start_i = len(cleaned) - 4
+                    upper_bones.extend(cleaned[:start_i])
+                    cleaned = cleaned[start_i:]
+                elif len(cleaned) == 5 and head_map[cleaned[4]][2] < head_map[cleaned[3]][2] - rig_height * 0.08:
+                    # True 4-segment articulated leg (e.g. Redeye Watcher L_Upleg_jnt_0..L_Ftleg_jnt_1,
+                    # Longleg, Tremortusk RearLeg, Bristleback FrontLeg, Dreadwing/Skydrifter/Spikesnout legs)
+                    pass
                 else:
+                    extra_fk = cleaned[4:]
                     cleaned = cleaned[:4]
-            ik_bones = cleaned[:3]
-            foot_bone = cleaned[3]
-            chain_len = 3
+            if len(cleaned) == 5:
+                ik_bones = cleaned[:4]
+                foot_bone = cleaned[4]
+                chain_len = 4
+            else:
+                ik_bones = cleaned[:3]
+                foot_bone = cleaned[3]
+                chain_len = 3
         else:
             ik_bones = cleaned[:2]
             foot_bone = cleaned[2]
             chain_len = 2
 
+        # Safety net: capture any remaining unowned limb ancestor bones between `upper_bones`/`ik_bones[0]`
+        # and the spine/hips/chest (e.g. Charger `l_shoulderJoint_0`, Tallneck `L_Front_Shoulder_01` & `hipJoint`,
+        # Bilegut `C_rearSpring_sjnt_0`, Grazer `backBodyJoint0/1`) so ZERO upper limb bones freeze in RestLock!
+        stop_anc = set(spine_chain) | set(neck_chain) | {root_bone, ground_bone, hips_bone}
+        top_chain_bone = upper_bones[0] if upper_bones else ik_bones[0]
+        missing_anc: list[str] = []
+        seen_anc = set(upper_bones) | set(ik_bones) | {foot_bone}
+        cur_anc = parent_map.get(top_chain_bone)
+        while cur_anc and cur_anc not in stop_anc and cur_anc not in seen_anc:
+            if not _is_ignored_bone(cur_anc) and not _is_detail_forbidden(cur_anc):
+                missing_anc.append(cur_anc)
+            seen_anc.add(cur_anc)
+            cur_anc = parent_map.get(cur_anc)
+        if missing_anc:
+            missing_anc.reverse()
+            upper_bones = missing_anc + upper_bones
+        shoulder_bone = upper_bones[-1] if upper_bones else None
+
         return {
             "name": label,
             "side": side,
             "shoulder": shoulder_bone,
+            "upper_bones": upper_bones,
             "ik_bones": ik_bones,
             "foot_bone": foot_bone,
             "extra_fk_bones": extra_fk,
             "is_flipper": is_flipper,
             "chain_length": chain_len,
-            "is_digitigrade": chain_len == 3,
+            "is_digitigrade": chain_len >= 3,
         }
 
     low_non_ignored = [n.lower() for n in names if not _is_ignored_bone(n)]
@@ -981,6 +1021,8 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
                 if entry_fl:
                     if sh_b and sh_b not in entry_fl["ik_bones"] and sh_b != entry_fl["foot_bone"]:
                         entry_fl["shoulder"] = sh_b
+                        if sh_b not in entry_fl.get("upper_bones", ()):
+                            entry_fl.setdefault("upper_bones", []).append(sh_b)
                     promoted_legs.append(entry_fl)
             if len(promoted_legs) == 2:
                 for lg in legs:
@@ -1085,6 +1127,7 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
     for lg in legs:
         if lg.get("shoulder"):
             primary_used.add(lg["shoulder"])
+        primary_used.update(lg.get("upper_bones") or ())
         primary_used.update(lg["ik_bones"])
         primary_used.add(lg["foot_bone"])
         primary_used.update(lg.get("extra_fk_bones") or ())
@@ -1175,45 +1218,46 @@ def analyze_rig_chains(joint_specs: list[dict[str, Any]]) -> dict[str, Any]:
                 fingers.append({"name": f"{stem}_{side}", "side": side, "parent_def": parent_map.get(ch[0]) or wb, "bones": ch})
                 primary_used.update(ch)
 
-    # 8b. Foot Toes, Talons, Dewclaws, Balls & Hooves (descendants of foot_bone + avian talon hubs + raptor dewclaws!)
+    # 8b. Foot Toes, Talons, Dewclaws, Balls & Hooves (descendants of foot_bone + trailing extra_fk_bones + avian talon hubs + raptor dewclaws!)
     toes: list[dict[str, Any]] = []
     for lg in legs:
-        fb = lg["foot_bone"]
         side = lg["side"]
-        direct_kids = [k for k in children_map.get(fb, []) if k not in primary_used and not _is_detail_forbidden(k)]
-        # Unwrap avian foot/metatarsal talon hubs (e.g. Stormbird/Glinthawk `L_Toe_sjnt_1` parenting Mid/Left/RightTalon,
-        # or Sunwing/Waterwing/Skydrifter/Dreadwing `L_leg_sjnt_4/5` parenting `footFinger0..3`) so EVERY talon gets its own curl lever!
-        hub_kids: list[str] = []
-        regular_kids: list[str] = []
-        for dk in direct_kids:
-            gkids = [g for g in children_map.get(dk, []) if g not in primary_used and not _is_detail_forbidden(g)]
-            if len(gkids) >= 2 and any(
-                any(tk in g.lower() for tk in ("talon", "footfinger", "toe", "claw")) for g in gkids
-            ):
-                hub_kids.append(dk)
-            else:
-                regular_kids.append(dk)
-        for hk in hub_kids:
-            # Keep the metatarsal hub itself as a single-bone foot-pad pivot, then collect each branching talon chain!
-            stem_h = re.sub(r"^[LlRrCc]_", "", hk)
-            stem_h = re.sub(r"[^A-Za-z0-9]+", "", stem_h)[:14] or "FootPad"
-            toes.append({"name": f"{stem_h}_{side}", "side": side, "parent_def": fb, "bones": [hk]})
-            primary_used.add(hk)
-            gkids = [g for g in children_map.get(hk, []) if g not in primary_used and not _is_detail_forbidden(g)]
-            for ci, ch in enumerate(_collect_sub_chains(gkids, children_map, head_map, primary_used, max_depth=4)[:10]):
+        foot_anchors = [lg["foot_bone"]] + list(lg.get("extra_fk_bones") or ())
+        for fb in foot_anchors:
+            direct_kids = [k for k in children_map.get(fb, []) if k not in primary_used and not _is_detail_forbidden(k)]
+            # Unwrap avian foot/metatarsal talon hubs (e.g. Stormbird/Glinthawk `L_Toe_sjnt_1` parenting Mid/Left/RightTalon,
+            # or Sunwing/Waterwing/Skydrifter/Dreadwing `L_leg_sjnt_4/5` parenting `footFinger0..3`) so EVERY talon gets its own curl lever!
+            hub_kids: list[str] = []
+            regular_kids: list[str] = []
+            for dk in direct_kids:
+                gkids = [g for g in children_map.get(dk, []) if g not in primary_used and not _is_detail_forbidden(g)]
+                if len(gkids) >= 2 and any(
+                    any(tk in g.lower() for tk in ("talon", "footfinger", "toe", "claw")) for g in gkids
+                ):
+                    hub_kids.append(dk)
+                else:
+                    regular_kids.append(dk)
+            for hk in hub_kids:
+                # Keep the metatarsal hub itself as a single-bone foot-pad pivot, then collect each branching talon chain!
+                stem_h = re.sub(r"^[LlRrCc]_", "", hk)
+                stem_h = re.sub(r"[^A-Za-z0-9]+", "", stem_h)[:14] or "FootPad"
+                toes.append({"name": f"{stem_h}_{side}", "side": side, "parent_def": fb, "bones": [hk]})
+                primary_used.add(hk)
+                gkids = [g for g in children_map.get(hk, []) if g not in primary_used and not _is_detail_forbidden(g)]
+                for ci, ch in enumerate(_collect_sub_chains(gkids, children_map, head_map, primary_used, max_depth=4)[:10]):
+                    stem = re.sub(r"^[LlRrCc]_", "", ch[0])
+                    stem = re.sub(r"_?sjnt_?\d+$", "", stem, flags=re.IGNORECASE)
+                    stem = re.sub(r"[^A-Za-z0-9]+", "", stem)[:14] or f"Talon{ci}"
+                    toes.append({"name": f"{stem}_{side}", "side": side, "parent_def": hk, "bones": ch})
+                    primary_used.update(ch)
+
+            sub_chains = _collect_sub_chains(regular_kids, children_map, head_map, primary_used, max_depth=4)
+            for ci, ch in enumerate(sub_chains[:10]):
                 stem = re.sub(r"^[LlRrCc]_", "", ch[0])
                 stem = re.sub(r"_?sjnt_?\d+$", "", stem, flags=re.IGNORECASE)
-                stem = re.sub(r"[^A-Za-z0-9]+", "", stem)[:14] or f"Talon{ci}"
-                toes.append({"name": f"{stem}_{side}", "side": side, "parent_def": hk, "bones": ch})
+                stem = re.sub(r"[^A-Za-z0-9]+", "", stem)[:14] or f"Toe{ci}"
+                toes.append({"name": f"{stem}_{side}", "side": side, "parent_def": fb, "bones": ch})
                 primary_used.update(ch)
-
-        sub_chains = _collect_sub_chains(regular_kids, children_map, head_map, primary_used, max_depth=4)
-        for ci, ch in enumerate(sub_chains[:10]):
-            stem = re.sub(r"^[LlRrCc]_", "", ch[0])
-            stem = re.sub(r"_?sjnt_?\d+$", "", stem, flags=re.IGNORECASE)
-            stem = re.sub(r"[^A-Za-z0-9]+", "", stem)[:14] or f"Toe{ci}"
-            toes.append({"name": f"{stem}_{side}", "side": side, "parent_def": fb, "bones": ch})
-            primary_used.update(ch)
         for lb in lg["ik_bones"]:
             dew_kids = [
                 k
@@ -4912,21 +4956,47 @@ def build_control_rig(
         lg_fk_coll = (front_legs_fk_coll if is_front_lg else legs_fk_coll) or body_coll
 
         hip_parent = _find_parent_driver(ik_defs[0], ctrl_cog)
-        sh_bone = lg.get("shoulder")
-        if sh_bone and sh_bone in def_rest and sh_bone not in driven_def_bones:
+        upper_defs = [
+            b
+            for b in (lg.get("upper_bones") or ([lg["shoulder"]] if lg.get("shoulder") else []))
+            if b in def_rest
+        ]
+        for ui, sh_bone in enumerate(upper_defs):
+            if sh_bone in driven_def_bones:
+                if sh_bone in def_to_driver_eb:
+                    hip_parent = def_to_driver_eb[sh_bone]
+                continue
             core_def_bones.add(sh_bone)
             sh_parent = _find_parent_driver(sh_bone, spine_parent_eb if is_front_lg else ctrl_cog)
+            next_b = upper_defs[ui + 1] if (ui + 1 < len(upper_defs)) else ik_defs[0]
+            sh_side = _extract_side(sh_bone)
+            is_center_bridge = sh_side == "C" and not any(
+                sh_bone.lower().startswith(p) for p in ("l_", "r_", "lf_", "rf_", "lb_", "rb_")
+            )
+            sh_name = (
+                _unique_name(f"CTRL_HipBridge_{re.sub(r'[^A-Za-z0-9_]+', '', sh_bone)[:18]}")
+                if is_center_bridge
+                else _unique_name(f"CTRL_Shoulder_{lname}" if ui == len(upper_defs) - 1 else f"CTRL_Shoulder_{lname}_{ui}")
+            )
+            sh_tail = def_rest[next_b][0]
+            if (sh_tail - def_rest[sh_bone][0]).length < 0.04:
+                sh_tail = def_rest[sh_bone][1]
             sh_ctrl = _new_bone(
-                _unique_name(f"CTRL_Shoulder_{lname}"),
+                sh_name,
                 def_rest[sh_bone][0],
-                def_rest[ik_defs[0]][0],
+                sh_tail,
                 sh_parent,
                 colls=(body_coll,),
             )
             ctrl_styles[sh_ctrl.name] = {
                 "widget": "shoulder",
                 "scale": _fit_scale(sh_bone, max(0.18, rig_h * 0.12), min_s=0.14, max_s=max(0.75, rig_h * 0.18), mult=1.18),
-                "side": side, "is_root": False, "is_detail": False, "category": "body", "lock_loc": True, "rot_mode": "XYZ",
+                "side": "C" if is_center_bridge else side,
+                "is_root": False,
+                "is_detail": False,
+                "category": "body",
+                "lock_loc": True,
+                "rot_mode": "XYZ",
             }
             _make_bind_child(sh_bone, sh_ctrl, "hfw_rig_legs_ik", "ROTATION")
             bake_fk_pairs.append({"ctrl": sh_ctrl.name, "def_bone": sh_bone, "mode": "ROTATION"})
@@ -6728,14 +6798,31 @@ def _write_fcurve_bulk(fcurves: Any, data_path: str, index: int, frames: np.ndar
     fc.update()
 
 
+def _iter_action_fcurves_cr(act: Any):
+    if hasattr(act, "layers") and act.layers:
+        for layer in act.layers:
+            for strip in getattr(layer, "strips", ()):
+                for cb in getattr(strip, "channelbags", ()):
+                    yield from cb.fcurves
+    elif hasattr(act, "fcurves"):
+        yield from act.fcurves
+
+
 def import_animations_into_armature(
     arm_obj: Any,
     bundle_dir: str | Path,
     *,
     activate_first: bool = True,
     switch_to_anim_mode: bool = True,
+    overwrite_existing: bool = True,
 ) -> list[Any]:
-    """Import all decoded `animations.npz` clips from a bundle or animation pack as native Blender Actions."""
+    """Import all decoded `animations.npz` clips from a bundle or animation pack as native Blender Actions.
+
+    When `overwrite_existing=True` (default), re-importing a clip (e.g. after toggling In-Place root stripping
+    or re-exporting a fixed pack) refreshes its F-curves cleanly instead of silently keeping stale Actions.
+    Also pads unkeyed pack bones (such as jaws, blades, or turrets animated in other clips of the rig) with a
+    single frame-1 rest keyframe so switching Actions in Blender never leaves stale pose bleed.
+    """
     if bpy is None or arm_obj is None or arm_obj.type != "ARMATURE":
         return []
 
@@ -6750,20 +6837,81 @@ def import_animations_into_armature(
     if not anim_metas:
         return []
 
+    strip_root_flag = bool(manifest.get("strip_root_motion", False))
     anim_npz = np.load(anim_npz_path)
     created_actions: list[Any] = []
     pbones = arm_obj.pose.bones
-    existing_by_id = {
-        str(a.get("hfw_anim_id", "")): a
-        for a in bpy.data.actions
-        if a.get("hfw_anim_kind") == "game_def" and a.get("hfw_anim_id")
-    }
+    existing_by_id: dict[str, Any] = {}
+    for a in list(bpy.data.actions):
+        if a.get("hfw_anim_kind") != "game_def" or not a.get("hfw_anim_id"):
+            continue
+        owner_arm = str(a.get("hfw_armature_name") or "")
+        if owner_arm and owner_arm != arm_obj.name:
+            continue
+        existing_by_id[str(a.get("hfw_anim_id"))] = a
+
+    # First pass: collect union of DEF bones animated across this pack (plus any existing Actions on this rig)
+    # so switching between clips (e.g. Scream_Roar with animated jaws -> Idle_Stance without jaw tracks)
+    # resets unkeyed bones cleanly to rest pose instead of leaving stale poses frozen on the rig.
+    union_loc_bones: set[str] = set()
+    union_rot_bones: set[str] = set()
+    union_scl_bones: set[str] = set()
+    dp_re = re.compile(r'^pose\.bones\["([^"]+)"\]\.(location|rotation_quaternion|scale)$')
+    for ex_act in existing_by_id.values():
+        for fc in _iter_action_fcurves_cr(ex_act):
+            m = dp_re.match(fc.data_path)
+            if not m:
+                continue
+            bn, prop = m.group(1), m.group(2)
+            if bn in pbones and not bn.startswith(("CTRL_", "MCH_", "ORG_")):
+                if prop == "location":
+                    union_loc_bones.add(bn)
+                elif prop == "rotation_quaternion":
+                    union_rot_bones.add(bn)
+                elif prop == "scale":
+                    union_scl_bones.add(bn)
+
+    for am in anim_metas:
+        key = am["key"]
+        jnames_scan: list[str] = list(am.get("joint_names") or ())
+        if not jnames_scan or f"{key}_has_loc" not in anim_npz:
+            continue
+        hl_s = anim_npz[f"{key}_has_loc"]
+        hr_s = anim_npz[f"{key}_has_rot"]
+        hs_s = anim_npz[f"{key}_has_scale"]
+        for k, bn in enumerate(jnames_scan):
+            if bn not in pbones or bn.startswith(("CTRL_", "MCH_", "ORG_")):
+                continue
+            if bool(hl_s[k]):
+                union_loc_bones.add(bn)
+            if bool(hr_s[k]):
+                union_rot_bones.add(bn)
+            if bool(hs_s[k]):
+                union_scl_bones.add(bn)
+
+    f1_arr = np.array([1.0], dtype=np.float32)
+    z1_arr = np.array([0.0], dtype=np.float32)
+    o1_arr = np.array([1.0], dtype=np.float32)
 
     for am in anim_metas:
         aid = str(am.get("anim_id", ""))
         if aid and aid in existing_by_id:
-            created_actions.append(existing_by_id[aid])
-            continue
+            if not overwrite_existing:
+                created_actions.append(existing_by_id[aid])
+                continue
+            old_act = existing_by_id.pop(aid)
+            if arm_obj.animation_data and arm_obj.animation_data.action == old_act:
+                arm_obj.animation_data.action = None
+            used_elsewhere = any(
+                o != arm_obj and o.animation_data and o.animation_data.action == old_act
+                for o in bpy.data.objects
+            )
+            if not used_elsewhere:
+                try:
+                    bpy.data.actions.remove(old_act, do_unlink=True)
+                except Exception:
+                    pass
+
         key = am["key"]
         aname = am["name"]
         num_frames = int(am["num_frames"])
@@ -6783,10 +6931,15 @@ def import_animations_into_armature(
         act["hfw_anim_category"] = str(am.get("category", ""))
         act["hfw_anim_description"] = str(am.get("description", ""))
         act["hfw_anim_kind"] = "game_def"
+        act["hfw_armature_name"] = arm_obj.name
+        act["hfw_strip_root_motion"] = strip_root_flag
         act["hfw_sample_rate"] = float(am.get("sample_rate", 30.0))
 
         frames = np.arange(1, num_frames + 1, dtype=np.float32)
         fcurves = cb.fcurves
+        clip_loc_bones: set[str] = set()
+        clip_rot_bones: set[str] = set()
+        clip_scl_bones: set[str] = set()
 
         for k, bname in enumerate(jnames):
             pb = pbones.get(bname)
@@ -6797,20 +6950,45 @@ def import_animations_into_armature(
                 dp = f'pose.bones["{bname}"].location'
                 for axis in range(3):
                     _write_fcurve_bulk(fcurves, dp, axis, frames, loc_arr[:, k, axis])
+                clip_loc_bones.add(bname)
             if bool(has_rot[k]):
                 dp = f'pose.bones["{bname}"].rotation_quaternion'
                 for axis in range(4):
                     _write_fcurve_bulk(fcurves, dp, axis, frames, rot_arr[:, k, axis])
+                clip_rot_bones.add(bname)
             if bool(has_scl[k]):
                 dp = f'pose.bones["{bname}"].scale'
                 for axis in range(3):
                     _write_fcurve_bulk(fcurves, dp, axis, frames, scl_arr[:, k, axis])
+                clip_scl_bones.add(bname)
+
+        # Pad unkeyed pack bones with a clean frame-1 rest keyframe to eliminate pose bleed when switching clips
+        for bname in sorted(union_loc_bones - clip_loc_bones):
+            dp = f'pose.bones["{bname}"].location'
+            for axis in range(3):
+                _write_fcurve_bulk(fcurves, dp, axis, f1_arr, z1_arr)
+        for bname in sorted(union_rot_bones - clip_rot_bones):
+            pb = pbones.get(bname)
+            if pb is not None:
+                pb.rotation_mode = "QUATERNION"
+            dp = f'pose.bones["{bname}"].rotation_quaternion'
+            _write_fcurve_bulk(fcurves, dp, 0, f1_arr, o1_arr)
+            for axis in (1, 2, 3):
+                _write_fcurve_bulk(fcurves, dp, axis, f1_arr, z1_arr)
+        for bname in sorted(union_scl_bones - clip_scl_bones):
+            dp = f'pose.bones["{bname}"].scale'
+            for axis in range(3):
+                _write_fcurve_bulk(fcurves, dp, axis, f1_arr, o1_arr)
 
         created_actions.append(act)
 
     anim_npz.close()
 
     if created_actions and activate_first:
+        # Clear any leftover pose transforms on DEF bones before evaluating the newly imported Action
+        for pb in pbones:
+            if not pb.name.startswith(("CTRL_", "MCH_", "ORG_")):
+                pb.matrix_basis = Matrix.Identity(4)
         first_act = created_actions[0]
         assign_action_to_armature(arm_obj, first_act)
         try:

@@ -1540,6 +1540,14 @@ def create_app(config: ToolkitConfig | None = None) -> FastAPI:
                     target_skeleton_id=skel_id or None,
                     limit=None,
                 )
+                if not all_clips and skel_id:
+                    all_clips = discover_entity_animations(
+                        state.game,
+                        entity_group_id=v_oid.group_id,
+                        asset_kind="machine",
+                        target_skeleton_id=None,
+                        limit=None,
+                    )
                 label = disp
             else:
                 gender = "male" if ("male" in target.lower() and "female" not in target.lower()) else "female"

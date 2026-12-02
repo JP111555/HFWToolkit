@@ -5381,9 +5381,15 @@ def _build_armature(
             edit_joint_bones[j["index"]].parent = edit_joint_bones[p]
 
     helper_bone_map: dict[str, str] = {}
+    helper_has_parent: dict[str, bool] = {}
     for hp in helpers:
-        hname = hp["name"]
+        hname = (hp.get("name") or "").strip()
+        if not hname:
+            continue
         pidx = hp["parent_joint_index"]
+        has_par = pidx is not None and 0 <= pidx < len(edit_joint_bones)
+        if hname in helper_bone_map and (helper_has_parent.get(hname, False) or not has_par):
+            continue
         wmat = _mat4(hp["world_matrix"])
         head = wmat.to_translation()
         eb = ebones.new(hname)
@@ -5391,10 +5397,11 @@ def _build_armature(
         eb.tail = head + Vector((0.0, 0.12, 0.0))
         eb.matrix = Matrix.Translation(head) @ wmat.to_3x3().normalized().to_4x4()
         eb.length = 0.12
-        if pidx is not None and 0 <= pidx < len(edit_joint_bones):
+        if has_par:
             eb.parent = edit_joint_bones[pidx]
         helper_bcoll.assign(eb)
         helper_bone_map[hname] = eb.name
+        helper_has_parent[hname] = has_par
 
     bpy.ops.object.mode_set(mode="OBJECT")
     arm_data.display_type = "STICK"
@@ -5634,10 +5641,21 @@ def _build_part_mesh_object(
         world_mat = _mat4(part_meta["world_matrix"])
         target_bone_name: str | None = None
         hname = part_meta.get("helper_name")
+        pidx_raw = part_meta.get("parent_joint_index")
         if hname and hname in helper_bone_map:
-            target_bone_name = helper_bone_map[hname]
-        elif part_meta.get("parent_joint_index") is not None:
-            pidx = int(part_meta["parent_joint_index"])
+            cand_hb = helper_bone_map[hname]
+            hb_data = arm_obj.data.bones.get(cand_hb) if arm_obj.type == "ARMATURE" else None
+            # Guard against an unparented helper bone when we know the exact parent joint index!
+            if hb_data is not None and hb_data.parent is None and pidx_raw is not None:
+                pidx = int(pidx_raw)
+                if 0 <= pidx < len(joint_names):
+                    target_bone_name = joint_names[pidx]
+                else:
+                    target_bone_name = cand_hb
+            else:
+                target_bone_name = cand_hb
+        elif pidx_raw is not None:
+            pidx = int(pidx_raw)
             if 0 <= pidx < len(joint_names):
                 target_bone_name = joint_names[pidx]
 
@@ -5925,6 +5943,7 @@ def import_bundle_into_scene(
     arm_obj["hfw_entity_id"] = manifest["entity_id"]
     arm_obj["hfw_codename"] = manifest["codename"]
     arm_obj["hfw_variant"] = variant
+    arm_obj["hfw_variant_index"] = int(manifest.get("variant_index", 0))
     arm_obj["hfw_skeleton_id"] = str(manifest.get("skeleton_id", ""))
     arm_obj["hfw_asset_kind"] = asset_kind
     if shader_controls:
@@ -6055,36 +6074,145 @@ def _iter_action_fcurves(act: Any):
 
 
 def _strip_root_motion_on_actions(arm_obj: Any, actions: list[Any]) -> int:
-    """Zero root-bone translation F-curves across `actions` so machines/characters animate cleanly in-place."""
+    """Strip horizontal (X/Y) root-bone translation across `actions` while preserving vertical (Z) jumps/pounces."""
     if arm_obj is None or arm_obj.type != "ARMATURE" or not actions:
         return 0
-    root_names = {
+    explicit_roots = {
         b.name
         for b in arm_obj.data.bones
         if not b.name.startswith(("CTRL_", "MCH_", "ORG_"))
-        and not any(tok in b.name.lower() for tok in ("hip", "pelvis", "cog"))
-        and (b.parent is None or b.name.lower() in ("rootbone", "root"))
+        and b.name.lower() in ("rootbone", "root")
     }
+    if explicit_roots:
+        root_names = explicit_roots
+    else:
+        root_names = {
+            b.name
+            for b in arm_obj.data.bones
+            if not b.name.startswith(("CTRL_", "MCH_", "ORG_"))
+            and not any(tok in b.name.lower() for tok in ("hip", "pelvis", "cog", "helper"))
+            and b.parent is None
+        }
     if not root_names:
         return 0
-    target_paths = {f'pose.bones["{rn}"].location' for rn in root_names}
+
+    path_to_root = {f'pose.bones["{rn}"].location': rn for rn in root_names}
+    root_rot: dict[str, tuple[Matrix, Matrix]] = {}
+    for rn in root_names:
+        bone = arm_obj.data.bones.get(rn)
+        if bone is not None:
+            rmat = bone.matrix_local.to_quaternion().to_matrix()
+            root_rot[rn] = (rmat, rmat.transposed())
+
     stripped = 0
     for act in actions:
-        touched = False
+        by_root: dict[str, dict[int, Any]] = {}
         for fc in _iter_action_fcurves(act):
-            if fc.data_path in target_paths:
-                for kp in fc.keyframe_points:
-                    kp.co.y = 0.0
-                    kp.handle_left.y = 0.0
-                    kp.handle_right.y = 0.0
-                fc.update()
+            rn = path_to_root.get(fc.data_path)
+            if rn is not None and fc.array_index in (0, 1, 2):
+                by_root.setdefault(rn, {})[int(fc.array_index)] = fc
+        touched = False
+        for rn, axis_fcs in by_root.items():
+            if rn not in root_rot:
+                continue
+            rmat, rmat_t = root_rot[rn]
+            fcs3 = [axis_fcs.get(0), axis_fcs.get(1), axis_fcs.get(2)]
+            n_pts = len(fcs3[0].keyframe_points) if fcs3[0] is not None else 0
+            aligned = (
+                all(fc is not None for fc in fcs3)
+                and n_pts > 0
+                and len(fcs3[1].keyframe_points) == n_pts
+                and len(fcs3[2].keyframe_points) == n_pts
+            )
+            if aligned:
+                arm_pts = [
+                    rmat
+                    @ Vector(
+                        (
+                            fcs3[0].keyframe_points[i].co.y,
+                            fcs3[1].keyframe_points[i].co.y,
+                            fcs3[2].keyframe_points[i].co.y,
+                        )
+                    )
+                    for i in range(n_pts)
+                ]
+                z_off = arm_pts[0].z if min(abs(v.z) for v in arm_pts) > 25.0 else 0.0
+                for i in range(n_pts):
+                    v_loc = rmat_t @ Vector((0.0, 0.0, arm_pts[i].z - z_off))
+                    hl_arm = rmat @ Vector(
+                        (
+                            fcs3[0].keyframe_points[i].handle_left.y,
+                            fcs3[1].keyframe_points[i].handle_left.y,
+                            fcs3[2].keyframe_points[i].handle_left.y,
+                        )
+                    )
+                    hr_arm = rmat @ Vector(
+                        (
+                            fcs3[0].keyframe_points[i].handle_right.y,
+                            fcs3[1].keyframe_points[i].handle_right.y,
+                            fcs3[2].keyframe_points[i].handle_right.y,
+                        )
+                    )
+                    hl_loc = rmat_t @ Vector((0.0, 0.0, hl_arm.z - z_off))
+                    hr_loc = rmat_t @ Vector((0.0, 0.0, hr_arm.z - z_off))
+                    for a in range(3):
+                        kp = fcs3[a].keyframe_points[i]
+                        kp.co.y = float(v_loc[a])
+                        kp.handle_left.y = float(hl_loc[a])
+                        kp.handle_right.y = float(hr_loc[a])
+                for fc in fcs3:
+                    fc.update()
+                touched = True
+            else:
+                all_frames = sorted({kp.co.x for fc in axis_fcs.values() for kp in fc.keyframe_points})
+                if not all_frames:
+                    continue
+                z_vals = [
+                    (
+                        rmat
+                        @ Vector(
+                            (
+                                axis_fcs[0].evaluate(fr) if 0 in axis_fcs else 0.0,
+                                axis_fcs[1].evaluate(fr) if 1 in axis_fcs else 0.0,
+                                axis_fcs[2].evaluate(fr) if 2 in axis_fcs else 0.0,
+                            )
+                        )
+                    ).z
+                    for fr in all_frames
+                ]
+                z_off = z_vals[0] if min(abs(z) for z in z_vals) > 25.0 else 0.0
+                new_vals: dict[int, list[float]] = {}
+                for a, fc in axis_fcs.items():
+                    vals_a: list[float] = []
+                    for kp in fc.keyframe_points:
+                        fr = kp.co.x
+                        v_cur = Vector(
+                            (
+                                axis_fcs[0].evaluate(fr) if 0 in axis_fcs else 0.0,
+                                axis_fcs[1].evaluate(fr) if 1 in axis_fcs else 0.0,
+                                axis_fcs[2].evaluate(fr) if 2 in axis_fcs else 0.0,
+                            )
+                        )
+                        v_arm = rmat @ v_cur
+                        v_loc = rmat_t @ Vector((0.0, 0.0, v_arm.z - z_off))
+                        vals_a.append(float(v_loc[a]))
+                    new_vals[a] = vals_a
+                for a, fc in axis_fcs.items():
+                    for kp, val in zip(fc.keyframe_points, new_vals[a]):
+                        kp.co.y = val
+                        kp.handle_left.y = val
+                        kp.handle_right.y = val
+                    fc.update()
                 touched = True
         if touched:
             stripped += 1
+
     for rn in root_names:
         pb = arm_obj.pose.bones.get(rn)
-        if pb is not None:
-            pb.location = (0.0, 0.0, 0.0)
+        if pb is not None and rn in root_rot:
+            rmat, rmat_t = root_rot[rn]
+            v_arm = rmat @ Vector(pb.location)
+            pb.location = rmat_t @ Vector((0.0, 0.0, v_arm.z))
     return stripped
 
 

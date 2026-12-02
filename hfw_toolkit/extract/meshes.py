@@ -9,7 +9,7 @@ import numpy as np
 
 from hfw_toolkit.decima.reader import UUIDRef
 from hfw_toolkit.decima.streaming_graph import HFWGame
-from hfw_toolkit.extract.skeleton import decima_mat34_to_np
+from hfw_toolkit.extract.skeleton import decima_mat34_to_np, decima_mat44_to_np, parse_edgeanim_base_pose
 
 
 @dataclass(slots=True)
@@ -37,6 +37,8 @@ class DecodedMesh:
     skeleton_id: str | None = None
     skeleton_joint_uuids: list[str | None] = field(default_factory=list)
     skeleton_joint_names: list[str] = field(default_factory=list)
+    skeleton_joint_parents: list[int] = field(default_factory=list)
+    skeleton_joint_world_mats: list[np.ndarray] = field(default_factory=list)
 
 
 def _align(val: int, alignment: int) -> int:
@@ -152,14 +154,56 @@ def _decode_primitives_from_mesh(
     mesh_skel_id: str | None = None
     mesh_skel_uuids: list[str | None] = []
     mesh_skel_names: list[str] = []
+    mesh_skel_parents: list[int] = []
+    mesh_skel_world_mats: list[np.ndarray] = []
     if is_skinned:
         mesh_skel = game.resolve_ref(mesh_obj.get("Skeleton"))
         if mesh_skel is not None:
             mesh_skel_id = str(mesh_skel.get("_id", ""))
-            for j in mesh_skel.get("Joints", ()):
+            raw_joints = mesh_skel.get("Joints", ())
+            edge_bytes = mesh_skel.get("EdgeAnimSkeleton", b"")
+            local_mats = (
+                parse_edgeanim_base_pose(edge_bytes)
+                if (mesh_skel.get("HasBindPose") and edge_bytes)
+                else []
+            )
+            has_pose = bool(local_mats)
+            for idx, j in enumerate(raw_joints):
                 jid = j.get("JointID")
                 mesh_skel_uuids.append(jid.uuid if isinstance(jid, UUIDRef) else None)
                 mesh_skel_names.append(j.get("Name", ""))
+                mesh_skel_parents.append(int(j.get("ParentIndex", -1)))
+                mesh_skel_world_mats.append(
+                    local_mats[idx].copy() if idx < len(local_mats) else np.eye(4, dtype=np.float64)
+                )
+            if has_pose and mesh_skel_world_mats:
+                done = [False] * len(mesh_skel_world_mats)
+
+                def _ensure_w(i: int) -> np.ndarray:
+                    if done[i]:
+                        return mesh_skel_world_mats[i]
+                    p = mesh_skel_parents[i]
+                    if 0 <= p < len(mesh_skel_world_mats) and p != i:
+                        mesh_skel_world_mats[i] = _ensure_w(p) @ mesh_skel_world_mats[i]
+                    done[i] = True
+                    return mesh_skel_world_mats[i]
+
+                for i in range(len(mesh_skel_world_mats)):
+                    _ensure_w(i)
+            # Fill any missing bind-pose matrices (e.g. HasBindPose=False mesh skeletons) from inv(IBM)!
+            jb_obj = game.resolve_ref(mesh_obj.get("SkinnedMeshJointBindings"))
+            if jb_obj is not None and jb_obj.get("_type") == "SkinnedMeshIndexedJointBindings":
+                jlist = jb_obj.get("JointIndexList", ())
+                ibms = jb_obj.get("InverseBindMatrices", ())
+                for jidx, ibm_raw in zip(jlist, ibms):
+                    ji = int(jidx)
+                    if 0 <= ji < len(mesh_skel_world_mats) and (
+                        not has_pose or np.allclose(mesh_skel_world_mats[ji], np.eye(4))
+                    ):
+                        try:
+                            mesh_skel_world_mats[ji] = np.linalg.inv(decima_mat44_to_np(ibm_raw))
+                        except np.linalg.LinAlgError:
+                            pass
 
     pos_scale = mesh_obj.get("PositionBoundsScale") if is_skinned else None
     pos_offset = mesh_obj.get("PositionBoundsOffset") if is_skinned else None
@@ -301,6 +345,8 @@ def _decode_primitives_from_mesh(
         skeleton_id=mesh_skel_id,
         skeleton_joint_uuids=mesh_skel_uuids,
         skeleton_joint_names=mesh_skel_names,
+        skeleton_joint_parents=mesh_skel_parents,
+        skeleton_joint_world_mats=mesh_skel_world_mats,
     )
 
 

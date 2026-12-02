@@ -2060,6 +2060,7 @@ def export_assembly_bundle(
         "entity_id": assembly.entity_id,
         "codename": assembly.codename,
         "display_name": assembly.display_name,
+        "variant_index": int(getattr(assembly, "variant_index", 0)),
         "variant_label": assembly.variant_label,
         "official_variant_name": assembly.official_variant_name,
         "shader_override_count": int(getattr(assembly, "shader_override_count", 0)),

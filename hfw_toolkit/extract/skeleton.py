@@ -387,7 +387,9 @@ def add_skeleton_helpers(
         for hp in sh.get("Helpers", ()):
             hid = hp.get("ID")
             huuid = hid.uuid if isinstance(hid, UUIDRef) else None
-            name = hp.get("Name", "")
+            name = (hp.get("Name", "") or "").strip()
+            if not name and not huuid:
+                continue
             link = hp.get("Link") or {}
             lj = link.get("Joint")
             ljuuid = lj.uuid if isinstance(lj, UUIDRef) else None
@@ -396,6 +398,23 @@ def add_skeleton_helpers(
             parent_joint = sd.joint_by_uuid.get(ljuuid) if ljuuid else None
             pidx = parent_joint.index if parent_joint is not None else None
             wmat = (parent_joint.world_matrix @ offset_mat) if parent_joint is not None else offset_mat.copy()
+
+            # Deduplicate helpers so unparented duplicates never overwrite parented helpers in Blender!
+            existing = (sd.helper_by_uuid.get(huuid) if huuid else None) or (
+                sd.helper_by_name.get(name) if name else None
+            )
+            if existing is not None:
+                # Upgrade an existing unparented helper if this duplicate provides a valid parent joint
+                if existing.parent_joint_index is None and pidx is not None:
+                    existing.parent_joint_uuid = ljuuid
+                    existing.parent_joint_index = pidx
+                    existing.offset_matrix = offset_mat
+                    existing.world_matrix = wmat
+                if huuid and huuid not in sd.helper_by_uuid:
+                    sd.helper_by_uuid[huuid] = existing
+                if name and name not in sd.helper_by_name:
+                    sd.helper_by_name[name] = existing
+                continue
 
             hi = HelperInfo(
                 name=name,
@@ -406,9 +425,9 @@ def add_skeleton_helpers(
                 world_matrix=wmat,
             )
             sd.helpers.append(hi)
-            if huuid and huuid not in sd.helper_by_uuid:
+            if huuid:
                 sd.helper_by_uuid[huuid] = hi
-            if name and name not in sd.helper_by_name:
+            if name:
                 sd.helper_by_name[name] = hi
 
         for ref in sh.get("ReferencedHelpers", ()):

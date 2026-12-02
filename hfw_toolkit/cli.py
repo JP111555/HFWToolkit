@@ -1067,6 +1067,14 @@ def _cmd_animations(args: argparse.Namespace, cfg: ToolkitConfig) -> int:
                     target_skeleton_id=skel_id or None,
                     limit=None,
                 )
+                if not all_clips and skel_id:
+                    all_clips = discover_entity_animations(
+                        game,
+                        entity_group_id=v_oid.group_id,
+                        asset_kind="machine",
+                        target_skeleton_id=None,
+                        limit=None,
+                    )
                 kind_lbl = "machine"
                 target_lbl = f"{disp} ({v_oid})"
             else:
@@ -1314,7 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
     p_b.add_argument("--no-broken-states", action="store_true")
     p_b.add_argument("--unpack-textures", action="store_true", help="Unpack TextureSets into individual semantic PNG maps instead of native game-packed textures")
     p_b.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement,jump', N diverse clips (e.g. '10'), or comma-separated ObjectIds")
-    p_b.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_b.add_argument("--strip-root-motion", action="store_true", help="Strip horizontal (X/Y) root-bone translation so animations play in-place while preserving vertical (Z) jump/pounce height")
     p_b.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_b.add_argument("--max-tex-size", type=int, default=None)
     p_b.add_argument("--out", default=None)
@@ -1327,7 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bl.add_argument("--no-detail", action="store_true")
     p_bl.add_argument("--no-control-rig", action="store_true", help="Skip automatic non-destructive IK/FK Control Rig generation")
     p_bl.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
-    p_bl.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_bl.add_argument("--strip-root-motion", action="store_true", help="Strip horizontal (X/Y) root-bone translation so animations play in-place while preserving vertical (Z) jump/pounce height")
     p_bl.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_bl.add_argument("--unpack-textures", action="store_true", help="Unpack TextureSets into individual semantic PNG maps instead of native game-packed textures")
     p_bl.add_argument("--pack", action="store_true", help="Pack textures inside .blend")
@@ -1342,7 +1350,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ue.add_argument("--no-broken-states", action="store_true")
     p_ue.add_argument("--no-control-rig", action="store_true")
     p_ue.add_argument("--animations", default=None, help="Include HFW animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
-    p_ue.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_ue.add_argument("--strip-root-motion", action="store_true", help="Strip horizontal (X/Y) root-bone translation so animations play in-place while preserving vertical (Z) jump/pounce height")
     p_ue.add_argument("--combine-anims-fbx", action="store_true", help="Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
     p_ue.add_argument("--unpack-textures", action="store_true", help="Unpack semantic PNG maps instead of native packed textures")
     p_ue.add_argument("--max-tex-size", type=int, default=None)
@@ -1364,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
     p_an_pk.add_argument("--variant", type=int, default=None, help="Optional machine variant index (e.g. 0=Horus Boss, 2=Horus Drill Tentacles)")
     p_an_pk.add_argument("--character", default="", help="Character name/gender (e.g. Aloy, female, male)")
     p_an_pk.add_argument("--animations", default="all", help="Animation selection: 'all', 'category:combat', 'category:movement,jump', N clips, or comma-separated ObjectIds")
-    p_an_pk.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+    p_an_pk.add_argument("--strip-root-motion", action="store_true", help="Strip horizontal (X/Y) root-bone translation so animations play in-place while preserving vertical (Z) jump/pounce height")
     p_an_pk.add_argument("--out", default=None, help="Output directory for assembly.json + animations.npz")
 
     p_im = sub.add_parser("inspect-material", help="Deep-analyze a RenderEffectResource & export UE5/HLSL reports")
@@ -1461,7 +1469,7 @@ def main(argv: list[str] | None = None) -> int:
         p_cx.add_argument("--hair-lod", type=int, default=2, help="HairResource LOD (0=ultra, 2=balanced default, 3=light)")
         p_cx.add_argument("--lod", type=int, default=0)
         p_cx.add_argument("--animations", default=None, help="Include HFW humanoid animations: 'all', 'category:combat', 'category:movement', N diverse clips, or comma-separated ObjectIds")
-        p_cx.add_argument("--strip-root-motion", action="store_true", help="Strip root-bone translation so animations play cleanly in-place")
+        p_cx.add_argument("--strip-root-motion", action="store_true", help="Strip horizontal (X/Y) root-bone translation so animations play in-place while preserving vertical (Z) jump/pounce height")
         p_cx.add_argument("--combine-anims-fbx", action="store_true", help="UE5: Bake rig, meshes, embedded PBR textures, and all animations into ONE single .fbx file")
         p_cx.add_argument("--no-control-rig", action="store_true", help="Skip automatic non-destructive IK/FK Control Rig generation")
         p_cx.add_argument("--unpack-textures", action="store_true")

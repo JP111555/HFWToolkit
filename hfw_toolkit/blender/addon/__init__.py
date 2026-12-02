@@ -756,8 +756,11 @@ class HFWToolkitSceneProps(PropertyGroup):
         max=2000,
     )
     strip_root_motion: BoolProperty(
-        name="In-Place (No Root Movement)",
-        description="Strip root-bone translation so animations play in place without moving across the scene",
+        name="In-Place (Keep Vertical Z)",
+        description=(
+            "Strip horizontal (X/Y) root-bone movement so animations play in place "
+            "while preserving vertical (Z) height for jumps, pounces, and dives"
+        ),
         default=False,
     )
     anim_browser_items: CollectionProperty(type=HFWAnimationBrowserItem)
@@ -1536,6 +1539,8 @@ class HFW_OT_ImportAnimationsToActiveRig(Operator):
             "--animations", anim_arg,
             "--out", str(pack_dir),
         ]
+        if flag == "--machine" and "hfw_variant_index" in arm:
+            cmd.extend(["--variant", str(int(arm["hfw_variant_index"]))])
         if props.strip_root_motion:
             cmd.append("--strip-root-motion")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -1544,10 +1549,11 @@ class HFW_OT_ImportAnimationsToActiveRig(Operator):
             return {"CANCELLED"}
 
         cr = _load_control_rig_module(toolkit_dir)
-        actions = cr.import_animations_into_armature(arm, pack_dir, activate_first=True)
+        actions = cr.import_animations_into_armature(arm, pack_dir, activate_first=True, overwrite_existing=True)
         if actions and "hfw_rig_master" in arm:
             arm["hfw_rig_master"] = 0.0
             arm.update_tag()
+            context.view_layer.update()
         self.report({"INFO"}, f"Imported {len(actions)} HFW animation Action(s) onto '{arm.name}'!")
         return {"FINISHED"}
 

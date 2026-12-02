@@ -1090,9 +1090,50 @@ def discover_entity_animations(
         ]
 
     cat_priority = {"combat": 0, "movement": 1, "idle": 2, "jump": 3, "emote": 4, "mounted": 5}
+
+    def _clip_sub_priority(c: AnimationClipInfo) -> int:
+        nm = c.name.lower()
+        if c.category == "combat":
+            if any(
+                k in nm
+                for k in (
+                    "breakfree",
+                    "flinch",
+                    "tumble",
+                    "death",
+                    "knockdown",
+                    "stagger",
+                    "stunned",
+                    "shield_break",
+                )
+            ):
+                return 2
+            if any(
+                k in nm
+                for k in (
+                    "bite",
+                    "combat_strike",
+                    "melee_attack",
+                    "stomp",
+                    "tail",
+                    "weapon_fire",
+                    "weapon_charge",
+                    "charge_",
+                    "combo_attack",
+                )
+            ):
+                return 0
+            return 1
+        if c.category == "emote":
+            return 0 if any(k in nm for k in ("scream", "roar", "snarl", "vocal", "call_reinforcements")) else 1
+        if c.category == "jump":
+            return 0 if any(k in nm for k in ("jump_leap", "pounce", "vault", "ground_breach")) else 1
+        return 0
+
     clips.sort(
         key=lambda c: (
             cat_priority.get(c.category, 9),
+            _clip_sub_priority(c),
             0 if c.events else 1,
             c.name,
         )
@@ -1213,9 +1254,9 @@ def _quat_xyzw_to_mat3(q: np.ndarray) -> np.ndarray:
 
 
 def is_root_motion_bone(joint_name: str, parent_index: int) -> bool:
-    """Return True for a skeleton's locomotion root bone (`rootBone` / parentless root), excluding hips/pelvis."""
+    """Return True for a skeleton's locomotion root bone (`rootBone` / parentless root), excluding hips/pelvis/helpers."""
     low = (joint_name or "").lower()
-    if any(tok in low for tok in ("hip", "pelvis", "cog")):
+    if any(tok in low for tok in ("hip", "pelvis", "cog", "helper")):
         return False
     return parent_index < 0 or low in ("rootbone", "root")
 
@@ -1342,9 +1383,25 @@ def remap_animation_to_blender_basis(
 
         is_root_b = is_root_motion_bone(bname, dst_j.parent_index)
         if strip_root_motion and is_root_b:
-            # Lock root-bone translation to (0, 0, 0) on every frame so the animation plays cleanly in-place
-            # while keeping root rotation (turns) and all hips/body/limb animations intact!
-            out_loc[:, k, :] = 0.0
+            # Strip ONLY horizontal (X/Y) root displacement in armature space while preserving vertical (Z)
+            # height so jumping, pouncing, leaping, and diving animations move up and down naturally!
+            # Also re-origin baked world-map altitudes (e.g. Horus Burning Shores Z=+242.8m) when min(|Z|) > 25m.
+            arm_delta = out_loc[:, k, :].astype(np.float64) @ w_rot.T
+            arm_delta[:, 0] = 0.0
+            arm_delta[:, 1] = 0.0
+            if float(np.min(np.abs(arm_delta[:, 2]))) > 25.0:
+                should_reorigin_z = True
+                if body_child_src is not None and body_child_src != src_i:
+                    raw_r0 = decoded.translations[0, src_i, :].astype(np.float64)
+                    raw_q0 = decoded.rotations_xyzw[0, src_i, :].astype(np.float64)
+                    raw_c0 = decoded.translations[0, body_child_src, :].astype(np.float64)
+                    body_w0 = raw_r0 + _quat_xyzw_to_mat3(raw_q0) @ raw_c0
+                    if float(np.linalg.norm(body_w0 - raw_r0)) >= float(np.linalg.norm(body_w0)):
+                        should_reorigin_z = False
+                if should_reorigin_z:
+                    arm_delta[:, 2] = arm_delta[:, 2] - arm_delta[0, 2]
+                    reorigined_root = True
+            out_loc[:, k, :] = (arm_delta @ w_rot).astype(np.float32)
             out_has_loc[k] = True
         elif use_t and is_root_b:
             # Auto re-origin baked world-map coordinates (e.g. Horus Burning Shores boss clips anchored at
@@ -1389,7 +1446,11 @@ def remap_animation_to_blender_basis(
         "has_loc": out_has_loc,
         "has_rot": out_has_rot,
         "has_scale": out_has_scale,
-        "locomotion_delta_t": [0.0, 0.0, 0.0] if strip_root_motion else list(decoded.locomotion_delta_t),
+        "locomotion_delta_t": (
+            [0.0, 0.0, float(decoded.locomotion_delta_t[2])]
+            if strip_root_motion
+            else list(decoded.locomotion_delta_t)
+        ),
         "events": [{"time": t, "name": nm} for t, nm in decoded.events],
     }
 
@@ -1556,7 +1617,14 @@ def export_animation_pack(
     if anim_arrays:
         np.savez_compressed(out_dir / "animations.npz", **anim_arrays)
     (out_dir / "assembly.json").write_text(
-        json.dumps({"schema_version": 4, "animations": anim_metas}, indent=2),
+        json.dumps(
+            {
+                "schema_version": 4,
+                "strip_root_motion": bool(strip_root_motion),
+                "animations": anim_metas,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return out_dir
